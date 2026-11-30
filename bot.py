@@ -1,0 +1,550 @@
+"""
+Pilot logbook Telegram bot -> Google Sheets.
+
+1. /log: writes a flight into the paper-style 'Masterfile' sheet without changing its layout.
+   It finds the month block by a label in column A (e.g. "APR 26"), then fills the first empty
+   row above that block's "TOTAL CARRIED FORWARD" row (columns B:J only; the sheet's own
+   formulas in K:N calculate day/night hours).
+
+2. Backfill: send a photo of an old paper logbook page. A vision model transcribes it, the bot
+   checks every row, and the results go to a 'Backfill' review tab. Rows marked OK are written
+   to Masterfile with /commit.
+
+Message format:
+/log date | marking | captain | capacity | from | to | dep | arr | notes (optional)
+/log 3-Apr-26 | 9V-NCM | KHOR YONG KOK | P1 U/S | WSSS | VVTS | 2303 | 0106 | Gusty on landing
+"""
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from datetime import date, datetime
+
+import gspread
+from dotenv import load_dotenv
+from gspread.utils import rowcol_to_a1
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
+                          MessageHandler, filters)
+
+# ---------- Settings (read from the .env file next to this script) ----------
+load_dotenv()
+
+import extract  # noqa: E402  (imported after load_dotenv so it sees OPENAI_API_KEY)
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]                        # from BotFather
+SHEET_ID = os.environ["SHEET_ID"]                          # the long ID in the Google Sheet URL
+# Path to the service-account key file (relative to this script, or absolute),
+# or the key's JSON content itself (for hosts where you can't upload a file).
+GOOGLE_CREDS = os.environ.get("GOOGLE_CREDS", "service_account.json").strip()
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Telegram number IDs allowed to use the bot, comma-separated. Empty = nobody.
+ALLOWED_USERS = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",")
+                 if x.lstrip("-").isdigit()}
+LOG_TAB = "Masterfile"      # the printed logbook sheet
+AIRCRAFT_TAB = "Remarks"    # column A = type, column B = marking
+PENDING_TAB = "Pending"     # flights waiting for a month block (not printed)
+NOTES_TAB = "Notes"         # personal notes (not printed)
+BACKFILL_TAB = "Backfill"   # transcribed paper pages waiting for review (not printed)
+
+LABEL_COL = 0               # column A: month label, e.g. "APR 26"
+DATE_COL = 1                # column B: date
+TOTALS_COL = 8              # column I: "TOTAL CARRIED FORWARD"
+FIRST_ROW_OFFSET = 3        # first flight row is this many rows below the label row
+
+PENDING_HEADER = ["Date", "Type", "Marking", "Captain", "Capacity", "From", "To", "Dep", "Arr"]
+NOTES_HEADER = ["Logged at (UTC)", "Date", "From", "To", "Dep", "Marking", "Note"]
+BACKFILL_HEADER = ["Batch", "Page row", "Date", "Type", "Marking", "Captain", "Capacity",
+                   "From", "To", "Dep", "Arr", "Day P1", "Day P2", "Night P1", "Night P2",
+                   "Remarks", "Check", "Status"]
+TIME_COLS = [("day_in_charge", "Day P1"), ("day_second", "Day P2"),
+             ("night_in_charge", "Night P1"), ("night_second", "Night P2")]
+
+USAGE = (
+    "Format (times in UTC):\n"
+    "/log date | marking | captain | capacity | from | to | dep | arr | notes\n\n"
+    "Example:\n"
+    "/log 3-Apr-26 | 9V-NCM | KHOR YONG KOK | P1 U/S | WSSS | VVTS | 2303 | 0106 | Gusty on landing\n\n"
+    "/retry  - write flights waiting in Pending (after adding a new month block)\n\n"
+    "Backfill old paper pages:\n"
+    "Send a page photo as a File (not a compressed photo), with the year as the caption, "
+    "e.g. 2019. Check the Backfill tab, then send /commit."
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+def google_client() -> gspread.Client:
+    if GOOGLE_CREDS.startswith("{"):
+        return gspread.service_account_from_dict(json.loads(GOOGLE_CREDS))
+    path = GOOGLE_CREDS if os.path.isabs(GOOGLE_CREDS) else os.path.join(HERE, GOOGLE_CREDS)
+    if not os.path.exists(path):
+        raise SystemExit(f"Google key file not found: {path}. Check GOOGLE_CREDS in .env.")
+    return gspread.service_account(filename=path)
+
+
+gc = google_client()
+book = gc.open_by_key(SHEET_ID)
+
+
+# ---------- Parsing ----------
+def parse_date(s: str) -> date:
+    for fmt in ("%d-%b-%y", "%d-%b-%Y", "%d/%m/%y", "%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s.strip(), fmt).date()
+        except ValueError:
+            pass
+    raise ValueError(f"Can't read date '{s}'. Use e.g. 3-Apr-26.")
+
+
+def parse_time(s: str) -> str:
+    t = s.replace(":", "").replace(".", "").strip()
+    if not re.fullmatch(r"\d{4}", t) or int(t[:2]) > 23 or int(t[2:]) > 59:
+        raise ValueError(f"Can't read time '{s}'. Use HHMM in UTC, e.g. 2303.")
+    return f"{t[:2]}:{t[2:]}"
+
+
+def parse_capacity(s: str) -> str:
+    c = s.strip().upper()
+    if c in ("P1", "P1 U/S", "P1U/S"):
+        return "P1 U/S"
+    if c == "P2":
+        return "P2"
+    raise ValueError(f"Capacity '{s}' must be P1 U/S or P2.")
+
+
+def parse_airport(s: str) -> str:
+    a = s.strip().upper()
+    if not re.fullmatch(r"[A-Z]{4}", a):
+        raise ValueError(f"Airport '{s}' must be a 4-letter ICAO code.")
+    return a
+
+
+def minutes_between(dep: str, arr: str) -> int:
+    d = int(dep[:2]) * 60 + int(dep[3:])
+    a = int(arr[:2]) * 60 + int(arr[3:])
+    return (a - d) % 1440
+
+
+def parse_duration(s: str) -> int:
+    """'2:03', '2.03' or '203' -> minutes."""
+    m = re.fullmatch(r"(\d{1,3})[:.](\d{2})", s.strip()) or re.fullmatch(r"(\d{1,2})(\d{2})", s.strip())
+    if not m or int(m.group(2)) > 59:
+        raise ValueError(f"Can't read duration '{s}'.")
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def fmt_minutes(m: int) -> str:
+    return f"{m // 60}:{m % 60:02d}"
+
+
+def find_year(text) -> int | None:
+    if not text:
+        return None
+    m = re.search(r"\b(19|20)\d{2}\b", str(text))
+    if m:
+        return int(m.group(0))
+    m = re.fullmatch(r"\s*'?(\d{2})\s*", str(text))
+    return 2000 + int(m.group(1)) if m else None
+
+
+def parse_backfill_date(s: str, year: int | None) -> date:
+    """Paper pages often write dates without the year (3/4, 03 Apr)."""
+    s = s.strip()
+    try:
+        return parse_date(s)
+    except ValueError:
+        pass
+    if year is None:
+        raise ValueError(f"Date '{s}' has no year. Add the year as the photo caption.")
+    for sep, fmt in (("/", "%d/%m/%Y"), ("-", "%d-%b-%Y"), (" ", "%d %b %Y"), ("-", "%d-%m-%Y")):
+        try:
+            return datetime.strptime(f"{s}{sep}{year}", fmt).date()
+        except ValueError:
+            pass
+    raise ValueError(f"Can't read date '{s}'.")
+
+
+# ---------- Sheet helpers ----------
+def get_or_create(name: str, header: list) -> gspread.Worksheet:
+    try:
+        return book.worksheet(name)
+    except gspread.WorksheetNotFound:
+        ws = book.add_worksheet(title=name, rows=500, cols=len(header))
+        ws.append_row(header)
+        return ws
+
+
+def aircraft_map() -> dict:
+    """Marking -> type, from the Remarks tab."""
+    return {r[1].strip().upper(): r[0].strip()
+            for r in book.worksheet(AIRCRAFT_TAB).get_all_values()[1:]
+            if len(r) > 1 and r[1].strip()}
+
+
+def lookup_type(marking: str):
+    return aircraft_map().get(marking)
+
+
+def cell(row: list, i: int) -> str:
+    return row[i].strip() if i < len(row) else ""
+
+
+def find_slot(ws: gspread.Worksheet, f: dict):
+    """Return (row_number, label) or (None, error_message)."""
+    label = f["date"].strftime("%b %y").upper()
+    data = ws.get_all_values()
+
+    header = next((i for i, r in enumerate(data) if cell(r, LABEL_COL).upper() == label), None)
+    if header is None:
+        return None, f"No {label} block found"
+
+    end = next((i for i in range(header + 1, len(data))
+                if cell(data[i], TOTALS_COL).upper().startswith("TOTAL CARRIED")), None)
+    if end is None:
+        return None, f"{label} block has no TOTAL CARRIED FORWARD row"
+
+    for i in range(header + FIRST_ROW_OFFSET, end):
+        r = data[i]
+        # Duplicate check: same date, route and departure already logged
+        if cell(r, DATE_COL):
+            try:
+                same_day = parse_date(cell(r, DATE_COL)) == f["date"]
+            except ValueError:
+                same_day = False
+            if same_day and cell(r, 6) == f["from"] and cell(r, 7) == f["to"] and cell(r, 8) == f["dep"]:
+                return None, f"Already logged in {label}, row {i + 1}"
+            continue
+        return i + 1, label
+
+    return None, f"{label} block is full"
+
+
+def save_pending(f: dict):
+    ws = get_or_create(PENDING_TAB, PENDING_HEADER)
+    ws.append_row([f["date"].isoformat(), f["type"], f["marking"], f["captain"], f["capacity"],
+                   f["from"], f["to"], f["dep"], f["arr"]], value_input_option="RAW")
+
+
+def save_note(f: dict):
+    ws = get_or_create(NOTES_TAB, NOTES_HEADER)
+    ws.append_row([datetime.utcnow().strftime("%Y-%m-%d %H:%M"), f["date"].isoformat(),
+                   f["from"], f["to"], f["dep"], f["marking"], f["notes"]], value_input_option="RAW")
+
+
+def write_flight(f: dict, save_notes: bool = True):
+    """Write one flight. Returns (ok, message)."""
+    ws = book.worksheet(LOG_TAB)
+    row, msg = find_slot(ws, f)
+    if row is None:
+        if msg.startswith("Already logged"):
+            return False, msg + ". Nothing written."
+        save_pending(f)
+        return False, msg + ". Saved to Pending; add the block, then send /retry."
+
+    ws.update(
+        range_name=f"B{row}:J{row}",
+        values=[[f["date"].isoformat(), f["type"], f["marking"], f["captain"], f["capacity"],
+                 f["from"], f["to"], f["dep"], f["arr"]]],
+        value_input_option="USER_ENTERED",   # so Sheets stores real dates and times
+    )
+    if save_notes and f.get("notes"):
+        save_note(f)
+    return True, f"Logged in {msg}, row {row}."
+
+
+def retry_pending():
+    ws = get_or_create(PENDING_TAB, PENDING_HEADER)
+    rows = ws.get_all_values()[1:]
+    if not rows:
+        return "Nothing in Pending."
+    ws.clear()
+    ws.append_row(PENDING_HEADER)
+    done = 0
+    for r in rows:
+        f = dict(zip(["date", "type", "marking", "captain", "capacity", "from", "to", "dep", "arr"], r))
+        f["date"] = parse_date(f["date"])
+        ok, _ = write_flight(f, save_notes=False)   # failures go back to Pending automatically
+        done += ok
+    return f"Written: {done}. Still pending: {len(rows) - done}."
+
+
+# ---------- Backfill: check transcribed rows ----------
+def check_row(raw: dict, year: int | None, types: dict):
+    """Validate one transcribed row. Returns (values for the Backfill tab, list of problems)."""
+    problems, v = [], {}
+
+    def field(key, parser, label):
+        text = (raw.get(key) or "").strip()
+        if not text:
+            problems.append(f"{label} missing")
+            return ""
+        try:
+            return parser(text)
+        except ValueError as e:
+            problems.append(str(e))
+            return text   # keep what was read so the reviewer can fix it
+
+    d = field("date", lambda s: parse_backfill_date(s, year), "date")
+    v["Date"] = d.isoformat() if isinstance(d, date) else d
+    v["Marking"] = (raw.get("marking") or "").strip().upper()
+    v["Type"] = types.get(v["Marking"]) or (raw.get("aircraft_type") or "").strip().upper()
+    if v["Marking"] and v["Marking"] not in types:
+        problems.append(f"marking {v['Marking']} not in {AIRCRAFT_TAB} tab")
+    v["Captain"] = (raw.get("captain") or "").strip().upper()
+    v["Capacity"] = field("capacity", parse_capacity, "capacity")
+    v["From"] = field("from", parse_airport, "from")
+    v["To"] = field("to", parse_airport, "to")
+    v["Dep"] = field("departure", parse_time, "departure")
+    v["Arr"] = field("arrival", parse_time, "arrival")
+    v["Remarks"] = (raw.get("remarks") or "").strip()
+
+    # Cross-check: hours written in the time columns must equal arrival minus departure.
+    # This is what catches a misread digit that still looks like a valid time.
+    written = 0
+    for key, col in TIME_COLS:
+        text = (raw.get(key) or "").strip()
+        v[col] = text
+        if text:
+            try:
+                written += parse_duration(text)
+            except ValueError as e:
+                problems.append(str(e))
+    if re.fullmatch(r"\d\d:\d\d", v["Dep"]) and re.fullmatch(r"\d\d:\d\d", v["Arr"]):
+        block = minutes_between(v["Dep"], v["Arr"])
+        if written == 0:
+            problems.append("no flight time written")
+        elif abs(block - written) > 1:
+            problems.append(f"written time {fmt_minutes(written)} ≠ dep–arr {fmt_minutes(block)}")
+
+    if raw.get("unclear_fields"):
+        problems.append("model unsure: " + ", ".join(raw["unclear_fields"]))
+    return v, problems
+
+
+def check_page_totals(page: dict) -> list:
+    """Compare the sum of each time column with the page's handwritten total."""
+    issues = []
+    totals = page.get("page_totals") or {}
+    if not any(totals.values()):
+        return ["no page total to check against"]
+    for key, col in TIME_COLS:
+        written_total = totals.get(key)
+        if not written_total:
+            continue
+        try:
+            expected = parse_duration(written_total)
+            actual = sum(parse_duration(r[key]) for r in page["rows"] if r.get(key))
+        except ValueError:
+            issues.append(f"{col}: couldn't read the totals")
+            continue
+        if expected != actual:
+            issues.append(f"{col}: rows add to {fmt_minutes(actual)}, page total says {written_total}")
+    return issues
+
+
+def stage_page(page: dict, hint: str, batch: str) -> str:
+    """Check a transcribed page and append it to the Backfill tab. Returns a summary."""
+    year = find_year(hint) or find_year(page.get("year_on_page"))
+    types = aircraft_map()
+    page_issues = check_page_totals(page)
+
+    out, flagged = [], []
+    for i, raw in enumerate(page["rows"], start=1):
+        v, problems = check_row(raw, year, types)
+        # A row is only pre-approved if it passes its own checks AND the page totals match.
+        status = "OK" if not problems and not page_issues else "REVIEW"
+        if problems:
+            flagged.append(i)
+        v.update({"Batch": batch, "Page row": i, "Check": "; ".join(problems), "Status": status})
+        out.append([v.get(h, "") for h in BACKFILL_HEADER])
+
+    if out:
+        get_or_create(BACKFILL_TAB, BACKFILL_HEADER).append_rows(out, value_input_option="RAW")
+
+    lines = [f"Read {len(out)} rows → {BACKFILL_TAB} tab (batch {batch})."]
+    if flagged:
+        lines.append(f"⚠️ Rows to check: {', '.join(map(str, flagged))}")
+    lines.append("✅ Page totals match." if not page_issues
+                 else "⚠️ Page check: " + "; ".join(page_issues) + " (all rows set to REVIEW)")
+    lines.append("Fix anything in the sheet, set Status to OK, then send /commit.")
+    return "\n".join(lines)
+
+
+def commit_backfill() -> str:
+    """Write every Backfill row with Status OK into Masterfile."""
+    ws = get_or_create(BACKFILL_TAB, BACKFILL_HEADER)
+    data = ws.get_all_values()
+    if len(data) < 2:
+        return "Backfill tab is empty."
+    col = {h: i for i, h in enumerate(data[0])}
+    status_col = col["Status"] + 1
+    updates, counts = [], {}
+
+    for n, r in enumerate(data[1:], start=2):
+        if cell(r, col["Status"]).upper() != "OK":
+            continue
+        try:   # re-check, because the reviewer may have edited the row
+            f = {
+                "date": parse_date(cell(r, col["Date"])),
+                "type": cell(r, col["Type"]),
+                "marking": cell(r, col["Marking"]).upper(),
+                "captain": cell(r, col["Captain"]).upper(),
+                "capacity": parse_capacity(cell(r, col["Capacity"])),
+                "from": parse_airport(cell(r, col["From"])),
+                "to": parse_airport(cell(r, col["To"])),
+                "dep": parse_time(cell(r, col["Dep"])),
+                "arr": parse_time(cell(r, col["Arr"])),
+            }
+            written = sum(parse_duration(cell(r, col[c])) for _, c in TIME_COLS if cell(r, col[c]))
+            block = minutes_between(f["dep"], f["arr"])
+            if abs(written - block) > 1:
+                raise ValueError(f"written time {fmt_minutes(written)} ≠ dep–arr {fmt_minutes(block)}")
+        except ValueError as e:
+            status = f"REVIEW: {e}"
+        else:
+            ok, msg = write_flight(f, save_notes=False)
+            status = "WRITTEN" if ok else ("DUPLICATE" if msg.startswith("Already") else "PENDING")
+            time.sleep(1.5)   # stay under Google's ~60 requests/minute limit
+        key = status.split(":")[0]
+        counts[key] = counts.get(key, 0) + 1
+        updates.append({"range": rowcol_to_a1(n, status_col), "values": [[status]]})
+
+    if not updates:
+        return "No rows with Status OK."
+    ws.batch_update(updates)
+    return "Done. " + ", ".join(f"{k}: {v}" for k, v in counts.items()) + \
+        ("\nPENDING rows need a month block; add it, then send /retry." if "PENDING" in counts else "")
+
+
+# ---------- Telegram handlers ----------
+def allowed(update: Update) -> bool:
+    return update.effective_user is not None and update.effective_user.id in ALLOWED_USERS
+
+
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if allowed(update):
+        return await update.message.reply_text(f"Your Telegram ID: {uid}\n\n{USAGE}")
+    await update.message.reply_text(
+        f"Your Telegram ID: {uid}\n\nYou don't have access yet. Send this number to the "
+        f"person running the bot so they can add it to ALLOWED_USERS.")
+
+
+async def log_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return await update.message.reply_text("Not authorised.")
+
+    parts = [p.strip() for p in update.message.text.partition(" ")[2].split("|")]
+    if len(parts) < 8:
+        return await update.message.reply_text(USAGE)
+
+    try:
+        f = {
+            "date": parse_date(parts[0]),
+            "marking": parts[1].upper(),
+            "captain": parts[2].upper(),
+            "capacity": parse_capacity(parts[3]),
+            "from": parse_airport(parts[4]),
+            "to": parse_airport(parts[5]),
+            "dep": parse_time(parts[6]),
+            "arr": parse_time(parts[7]),
+            "notes": " | ".join(parts[8:]).strip(),
+        }
+    except ValueError as e:
+        return await update.message.reply_text(str(e))
+
+    f["type"] = await asyncio.to_thread(lookup_type, f["marking"])
+    if not f["type"]:
+        return await update.message.reply_text(f"Marking {f['marking']} isn't in the {AIRCRAFT_TAB} tab.")
+
+    mins = minutes_between(f["dep"], f["arr"])
+    ctx.user_data["pending"] = f
+    summary = (
+        f"{f['date']:%d-%b-%y}  {f['type']} {f['marking']}\n"
+        f"Captain: {f['captain']}  ({f['capacity']})\n"
+        f"{f['from']} → {f['to']}   {f['dep']}–{f['arr']} UTC\n"
+        f"Block time: {fmt_minutes(mins)}"
+        + (f"\nNote: {f['notes']}" if f["notes"] else "")
+    )
+    buttons = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Log it", callback_data="ok"),
+                                     InlineKeyboardButton("❌ Cancel", callback_data="no")]])
+    await update.message.reply_text(summary, reply_markup=buttons)
+
+
+async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not allowed(update):
+        return
+    f = ctx.user_data.pop("pending", None)   # pop() stops a double tap logging twice
+    if q.data == "no":
+        return await q.edit_message_text("Cancelled.")
+    if f is None:
+        return await q.edit_message_text("Nothing to log (already handled).")
+    try:
+        _, msg = await asyncio.to_thread(write_flight, f)
+    except Exception as e:   # keep the bot alive if Google is unreachable
+        logging.exception("Write failed")
+        ctx.user_data["pending"] = f
+        return await q.edit_message_text(f"Couldn't reach the sheet ({e}). Tap /log again later.")
+    await q.edit_message_text(msg)
+
+
+async def retry_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return await update.message.reply_text("Not authorised.")
+    msg = await asyncio.to_thread(retry_pending)
+    await update.message.reply_text(msg)
+
+
+async def page_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """A photo of a paper logbook page: transcribe, check, and stage it for review."""
+    if not allowed(update):
+        return await update.message.reply_text("Not authorised.")
+    m = update.message
+    if m.document:
+        tg_file, mime, compressed = await m.document.get_file(), m.document.mime_type, False
+    else:
+        tg_file, mime, compressed = await m.photo[-1].get_file(), "image/jpeg", True
+
+    await m.reply_text("Reading the page…")
+    image = bytes(await tg_file.download_as_bytearray())
+    batch = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    try:
+        page = await asyncio.to_thread(extract.read_page, image, mime, m.caption or "")
+        summary = await asyncio.to_thread(stage_page, page, m.caption or "", batch)
+    except Exception as e:
+        logging.exception("Backfill failed")
+        return await m.reply_text(f"Couldn't process the page ({e}).")
+    if compressed:
+        summary += "\n\nTip: send pages as a File, not a Photo. Telegram compresses photos, which hurts accuracy."
+    await m.reply_text(summary)
+
+
+async def commit_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return await update.message.reply_text("Not authorised.")
+    await update.message.reply_text("Writing approved rows…")
+    msg = await asyncio.to_thread(commit_backfill)
+    await update.message.reply_text(msg)
+
+
+def main():
+    if not ALLOWED_USERS:
+        logging.warning("ALLOWED_USERS is empty: nobody can use the bot. Send /start to get "
+                        "your ID, add it to .env, then restart.")
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler(["start", "help"], start))
+    app.add_handler(CommandHandler("log", log_cmd))
+    app.add_handler(CommandHandler("retry", retry_cmd))
+    app.add_handler(CommandHandler("commit", commit_cmd))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, page_photo))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
