@@ -1,0 +1,8 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app.py": {
+      "excludeFiles": "{tests/**,**/test_*.py,.venv/**,check_setup.py,set_webhook.py,TESTING.md}"
+    }
+  }
+}

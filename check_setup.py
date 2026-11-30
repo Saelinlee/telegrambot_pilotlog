@@ -46,8 +46,20 @@ else:
 print("2. Telegram")
 try:
     from telegram import Bot
-    me = asyncio.run(Bot(os.environ["BOT_TOKEN"]).get_me())
+    async def tg():
+        async with Bot(os.environ["BOT_TOKEN"]) as b:
+            return await b.get_me(), await b.get_webhook_info()
+    me, hook = asyncio.run(tg())
     ok(f"token works, bot is @{me.username}")
+    if hook.url:
+        ok(f"webhook mode: messages go to {hook.url}")
+        if hook.last_error_message:
+            fail(f"Telegram's last delivery error: {hook.last_error_message}")
+    else:
+        ok("polling mode (no webhook): run `py bot.py` to start the bot")
+    secret = os.environ.get("WEBHOOK_SECRET", "")
+    if secret and not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", secret):
+        fail("WEBHOOK_SECRET must be 16-256 characters of A-Z, a-z, 0-9, _ or -")
 except Exception as e:
     fail(f"Telegram: {e}")
 

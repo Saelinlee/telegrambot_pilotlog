@@ -190,7 +190,7 @@ Stop the bot with **Ctrl + C**.
 pip install -r requirements-dev.txt
 py -m pytest tests -v
 ```
-These use a fake in-memory spreadsheet. They cover parsing, writing into the right month tab (including tabs with several printed pages), never touching the formula columns K–N, duplicates, full or missing tabs, and the backfill checks.
+These use a fake in-memory spreadsheet and a fake Telegram. They cover the webhook's secret check, the ✅/❌ step, parsing, writing into the right month tab (including tabs with several printed pages), never touching the formula columns K–N, duplicates, full or missing tabs, and the backfill checks.
 
 **2. Setup check (read-only, uses your real keys and sheet):**
 ```powershell
@@ -202,18 +202,41 @@ It confirms the Telegram token, Google access, each month tab's layout, that eve
 
 ## Hosting
 
-The bot only works while `bot.py` is running. It uses **polling**: it stays connected and keeps asking Telegram for new messages, so it needs a host that runs a program 24/7. Requires Python 3.10 or newer.
+The bot runs in one of two modes. Requires Python 3.10 or newer (Vercel uses 3.12).
 
-**Serverless platforms (Vercel, Netlify) can't run it as-is.** They only run code when a web request arrives and stop it soon after. That would need a webhook version of the bot, with the pending ✅/❌ confirmations stored in a database instead of memory.
+| Mode | How messages arrive | Use it for |
+|---|---|---|
+| **Polling** (`py bot.py`) | The bot keeps asking Telegram for new messages | Testing on your own computer |
+| **Webhook** (`app.py`) | Telegram sends each message to your URL; code runs only then | Vercel, free and always on |
 
-### Railway (recommended)
-1. Push the project to a **private** GitHub repo. Check that `.env` and `service_account.json` are *not* in it.
-2. In Railway: **New Project → Deploy from GitHub repo**.
-3. **Variables:** add `BOT_TOKEN`, `SHEET_ID`, `ALLOWED_USERS`, `OPENAI_API_KEY`, `OPENAI_MODEL`. For `GOOGLE_CREDS`, paste the **whole content** of `service_account.json` (one line is fine), because you can't upload the file.
-4. **Settings → Deploy → Start command:** `python bot.py`. No public domain or port is needed.
-5. Watch **Deploy logs** for errors, then send `/start` to the bot.
+Telegram allows only one mode at a time. `py set_webhook.py --info` shows which one is active.
 
-**Run only one copy.** If the bot is running on your laptop and on Railway at the same time, Telegram returns a "Conflict: terminated by other getUpdates request" error. Stop the local copy before deploying.
+### Vercel (recommended)
+
+No database is needed: the ✅/❌ step reads the flight back from the `/log` message it replied to, so nothing is kept in memory between messages.
+
+1. **Make a webhook secret** (any long random string) and add it to your local `.env` as `WEBHOOK_SECRET=`:
+   ```powershell
+   py -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+2. **Push the project to a private GitHub repo.** Check that `.env` and `service_account.json` are *not* in it (`git status`).
+3. In Vercel: **Add New → Project → import the repo.** Leave the framework as "Other".
+4. **Environment Variables:** add `BOT_TOKEN`, `SHEET_ID`, `ALLOWED_USERS`, `WEBHOOK_SECRET` (same value as step 1), `OPENAI_API_KEY`, `OPENAI_MODEL`. For `GOOGLE_CREDS`, paste the **whole content** of `service_account.json`, because you can't upload the file.
+5. **Deploy.** Open the project URL in a browser: it should say "Logbook bot is running."
+6. **Connect Telegram to it** from your computer:
+   ```powershell
+   py set_webhook.py https://your-project.vercel.app
+   ```
+7. Send `/start` to the bot. If nothing happens, run `py set_webhook.py --info` to see Telegram's last error, and check **Vercel → Logs**.
+
+**Changing environment variables** (e.g. adding someone to `ALLOWED_USERS`) needs a **Redeploy** in Vercel to take effect.
+
+**Testing locally after going live:** `py bot.py` refuses to start while the webhook is set, because polling would switch the live bot off. Run `py set_webhook.py --delete`, test, then run `py set_webhook.py https://...` again.
+
+**Limits on Vercel Hobby:** each message must finish within 5 minutes. A `/log` takes a couple of seconds; a backfill page photo usually takes well under a minute.
+
+### Railway (alternative, always-on)
+Runs `bot.py` in polling mode with no code changes, for about $5/month. Push to GitHub, create a project from the repo, add the same variables (no `WEBHOOK_SECRET` needed), set the start command to `python bot.py`, and run `py set_webhook.py --delete` first if a webhook was set.
 
 ## Security
 
@@ -221,6 +244,7 @@ The bot only works while `bot.py` is running. It uses **polling**: it stays conn
 - If a key or token leaks: revoke the token in BotFather (`/revoke`) and delete the key in Google Cloud Console, then create new ones.
 - Only IDs in `ALLOWED_USERS` can log flights or use your OpenAI credit. Strangers who find the bot get "Not authorised". An empty list means nobody can use it.
 - Telegram bot chats aren't end-to-end encrypted. Keep sensitive notes minimal.
+- **Webhook secret:** Vercel rejects any request without the right `WEBHOOK_SECRET` header. Without it, anyone who found the URL could send a fake message "from" your Telegram ID and write into the logbook. If it leaks, make a new one, update Vercel, redeploy, and run `set_webhook.py` again.
 - **Backfill sends page photos to OpenAI.** The photos include captains' names, routes and dates. Check your OpenAI account's data-retention settings before using it, and only send pages the logbook owner has agreed to.
 
 ## Known limitations

@@ -1,14 +1,16 @@
 """
 Pilot logbook Telegram bot -> Google Sheets.
 
-1. /log: writes a flight into the paper-style 'Masterfile' sheet without changing its layout.
-   It finds the month block by a label in column A (e.g. "APR 26"), then fills the first empty
-   row above that block's "TOTAL CARRIED FORWARD" row (columns B:J only; the sheet's own
-   formulas in K:N calculate day/night hours).
+One tab per month, named like "APR 26", in the paper logbook layout.
+
+1. /log: opens the flight's month tab and fills the first empty flight row (columns B:J only).
+   Flight rows are the rows between a header row containing "IN CHARGE" and the next
+   "TOTAL CARRIED FORWARD" row, so a tab can hold one or several printed pages.
+   The sheet's own formulas in K:N calculate day/night hours and totals.
 
 2. Backfill: send a photo of an old paper logbook page. A vision model transcribes it, the bot
    checks every row, and the results go to a 'Backfill' review tab. Rows marked OK are written
-   to Masterfile with /commit.
+   into the month tabs with /commit.
 
 Message format:
 /log date | marking | captain | capacity | from | to | dep | arr | notes (optional)
@@ -26,7 +28,7 @@ from datetime import date, datetime
 import gspread
 from dotenv import load_dotenv
 from gspread.utils import rowcol_to_a1
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
@@ -45,16 +47,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Telegram number IDs allowed to use the bot, comma-separated. Empty = nobody.
 ALLOWED_USERS = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",")
                  if x.lstrip("-").isdigit()}
-LOG_TAB = "Masterfile"      # the printed logbook sheet
 AIRCRAFT_TAB = "Remarks"    # column A = type, column B = marking
-PENDING_TAB = "Pending"     # flights waiting for a month block (not printed)
+PENDING_TAB = "Pending"     # flights waiting for their month tab (not printed)
 NOTES_TAB = "Notes"         # personal notes (not printed)
 BACKFILL_TAB = "Backfill"   # transcribed paper pages waiting for review (not printed)
 
-LABEL_COL = 0               # column A: month label, e.g. "APR 26"
-DATE_COL = 1                # column B: date
-TOTALS_COL = 8              # column I: "TOTAL CARRIED FORWARD"
-FIRST_ROW_OFFSET = 3        # first flight row is this many rows below the label row
+# Month tabs: columns B..J = date, type, marking, captain, capacity, from, to, dep, arr
+DATE_COL, FROM_COL, TO_COL, DEP_COL = 1, 6, 7, 8
+TOTALS_COL = 8              # column I holds "TOTAL CARRIED FORWARD"
+HEADER_MARK = "IN CHARGE"   # text in the last header row, just above the first flight row
 
 PENDING_HEADER = ["Date", "Type", "Marking", "Captain", "Capacity", "From", "To", "Dep", "Arr"]
 NOTES_HEADER = ["Logged at (UTC)", "Date", "From", "To", "Dep", "Marking", "Note"]
@@ -69,7 +70,7 @@ USAGE = (
     "/log date | marking | captain | capacity | from | to | dep | arr | notes\n\n"
     "Example:\n"
     "/log 3-Apr-26 | 9V-NCM | KHOR YONG KOK | P1 U/S | WSSS | VVTS | 2303 | 0106 | Gusty on landing\n\n"
-    "/retry  - write flights waiting in Pending (after adding a new month block)\n\n"
+    "/retry  - write flights waiting in Pending (after adding a new month tab)\n\n"
     "Backfill old paper pages:\n"
     "Send a page photo as a File (not a compressed photo), with the year as the caption, "
     "e.g. 2019. Check the Backfill tab, then send /commit."
@@ -192,34 +193,58 @@ def cell(row: list, i: int) -> str:
     return row[i].strip() if i < len(row) else ""
 
 
+def month_label(d: date) -> str:
+    return d.strftime("%b %y").upper()          # 2026-04-03 -> "APR 26"
+
+
+def norm_title(t: str) -> str:
+    return re.sub(r"[\s\-_]+", " ", t.strip()).upper()
+
+
+def month_tab(label: str):
+    """The tab for this month, tolerating case and stray spaces ("Apr 26 ", "APR-26")."""
+    return next((ws for ws in book.worksheets() if norm_title(ws.title) == label), None)
+
+
+def flight_rows(data: list) -> list:
+    """0-based indexes of flight rows: after an 'IN CHARGE' header row, before 'TOTAL CARRIED'."""
+    rows, inside = [], False
+    for i, r in enumerate(data):
+        if any(c.strip().upper() == HEADER_MARK for c in r):
+            inside = True
+        elif cell(r, TOTALS_COL).upper().startswith("TOTAL CARRIED"):
+            inside = False
+        elif inside:
+            rows.append(i)
+    return rows
+
+
 def find_slot(ws: gspread.Worksheet, f: dict):
-    """Return (row_number, label) or (None, error_message)."""
-    label = f["date"].strftime("%b %y").upper()
+    """Return (row_number, message). row_number is None when nothing should be written."""
+    label = ws.title.strip()
     data = ws.get_all_values()
+    rows = flight_rows(data)
+    if not rows:
+        return None, (f"{label}: no flight rows found (expected a header row with "
+                      f"'{HEADER_MARK}' and a 'TOTAL CARRIED FORWARD' row in column I)")
 
-    header = next((i for i, r in enumerate(data) if cell(r, LABEL_COL).upper() == label), None)
-    if header is None:
-        return None, f"No {label} block found"
-
-    end = next((i for i in range(header + 1, len(data))
-                if cell(data[i], TOTALS_COL).upper().startswith("TOTAL CARRIED")), None)
-    if end is None:
-        return None, f"{label} block has no TOTAL CARRIED FORWARD row"
-
-    for i in range(header + FIRST_ROW_OFFSET, end):
+    # Duplicate check over the whole month: same date, route and departure time
+    for i in rows:
         r = data[i]
-        # Duplicate check: same date, route and departure already logged
-        if cell(r, DATE_COL):
-            try:
-                same_day = parse_date(cell(r, DATE_COL)) == f["date"]
-            except ValueError:
-                same_day = False
-            if same_day and cell(r, 6) == f["from"] and cell(r, 7) == f["to"] and cell(r, 8) == f["dep"]:
-                return None, f"Already logged in {label}, row {i + 1}"
+        if not cell(r, DATE_COL):
             continue
-        return i + 1, label
+        try:
+            same_day = parse_date(cell(r, DATE_COL)) == f["date"]
+        except ValueError:
+            same_day = False
+        if (same_day and cell(r, FROM_COL).upper() == f["from"] and cell(r, TO_COL).upper() == f["to"]
+                and cell(r, DEP_COL)[:5].zfill(5) == f["dep"]):
+            return None, f"Already logged in {label}, row {i + 1}"
 
-    return None, f"{label} block is full"
+    empty = next((i for i in rows if not cell(data[i], DATE_COL)), None)
+    if empty is None:
+        return None, f"{label} is full"
+    return empty + 1, label
 
 
 def save_pending(f: dict):
@@ -236,13 +261,17 @@ def save_note(f: dict):
 
 def write_flight(f: dict, save_notes: bool = True):
     """Write one flight. Returns (ok, message)."""
-    ws = book.worksheet(LOG_TAB)
+    label = month_label(f["date"])
+    ws = month_tab(label)
+    if ws is None:
+        save_pending(f)
+        return False, f"No {label} tab yet. Saved to Pending; add the tab, then send /retry."
     row, msg = find_slot(ws, f)
     if row is None:
         if msg.startswith("Already logged"):
             return False, msg + ". Nothing written."
         save_pending(f)
-        return False, msg + ". Saved to Pending; add the block, then send /retry."
+        return False, msg + ". Saved to Pending; fix the tab, then send /retry."
 
     ws.update(
         range_name=f"B{row}:J{row}",
@@ -374,7 +403,7 @@ def stage_page(page: dict, hint: str, batch: str) -> str:
 
 
 def commit_backfill() -> str:
-    """Write every Backfill row with Status OK into Masterfile."""
+    """Write every Backfill row with Status OK into the month tabs."""
     ws = get_or_create(BACKFILL_TAB, BACKFILL_HEADER)
     data = ws.get_all_values()
     if len(data) < 2:
@@ -416,7 +445,7 @@ def commit_backfill() -> str:
         return "No rows with Status OK."
     ws.batch_update(updates)
     return "Done. " + ", ".join(f"{k}: {v}" for k, v in counts.items()) + \
-        ("\nPENDING rows need a month block; add it, then send /retry." if "PENDING" in counts else "")
+        ("\nPENDING rows need a month tab; add it, then send /retry." if "PENDING" in counts else "")
 
 
 # ---------- Telegram handlers ----------
@@ -433,35 +462,41 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"person running the bot so they can add it to ALLOWED_USERS.")
 
 
+def parse_log_text(text: str) -> dict:
+    """'/log date | marking | ...' -> flight dict. Raises ValueError with a readable message."""
+    parts = [p.strip() for p in text.partition(" ")[2].split("|")]
+    if len(parts) < 8:
+        raise ValueError(USAGE)
+    f = {
+        "date": parse_date(parts[0]),
+        "marking": parts[1].upper(),
+        "captain": parts[2].upper(),
+        "capacity": parse_capacity(parts[3]),
+        "from": parse_airport(parts[4]),
+        "to": parse_airport(parts[5]),
+        "dep": parse_time(parts[6]),
+        "arr": parse_time(parts[7]),
+        "notes": " | ".join(parts[8:]).strip(),
+    }
+    f["type"] = lookup_type(f["marking"])
+    if not f["type"]:
+        raise ValueError(f"Marking {f['marking']} isn't in the {AIRCRAFT_TAB} tab.")
+    return f
+
+
+CONFIRM_BUTTONS = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Log it", callback_data="ok"),
+                                         InlineKeyboardButton("❌ Cancel", callback_data="no")]])
+
+
 async def log_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await update.message.reply_text("Not authorised.")
-
-    parts = [p.strip() for p in update.message.text.partition(" ")[2].split("|")]
-    if len(parts) < 8:
-        return await update.message.reply_text(USAGE)
-
     try:
-        f = {
-            "date": parse_date(parts[0]),
-            "marking": parts[1].upper(),
-            "captain": parts[2].upper(),
-            "capacity": parse_capacity(parts[3]),
-            "from": parse_airport(parts[4]),
-            "to": parse_airport(parts[5]),
-            "dep": parse_time(parts[6]),
-            "arr": parse_time(parts[7]),
-            "notes": " | ".join(parts[8:]).strip(),
-        }
+        f = await asyncio.to_thread(parse_log_text, update.message.text)
     except ValueError as e:
         return await update.message.reply_text(str(e))
 
-    f["type"] = await asyncio.to_thread(lookup_type, f["marking"])
-    if not f["type"]:
-        return await update.message.reply_text(f"Marking {f['marking']} isn't in the {AIRCRAFT_TAB} tab.")
-
     mins = minutes_between(f["dep"], f["arr"])
-    ctx.user_data["pending"] = f
     summary = (
         f"{f['date']:%d-%b-%y}  {f['type']} {f['marking']}\n"
         f"Captain: {f['captain']}  ({f['capacity']})\n"
@@ -469,9 +504,10 @@ async def log_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"Block time: {fmt_minutes(mins)}"
         + (f"\nNote: {f['notes']}" if f["notes"] else "")
     )
-    buttons = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Log it", callback_data="ok"),
-                                     InlineKeyboardButton("❌ Cancel", callback_data="no")]])
-    await update.message.reply_text(summary, reply_markup=buttons)
+    # Reply *to* the /log message. When ✅ is tapped, the bot reads the flight back from that
+    # quoted message, so nothing has to be kept in memory between the two steps. This is what
+    # lets the bot run on serverless hosts such as Vercel.
+    await update.message.reply_text(summary, reply_markup=CONFIRM_BUTTONS, do_quote=True)
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -479,18 +515,25 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     if not allowed(update):
         return
-    f = ctx.user_data.pop("pending", None)   # pop() stops a double tap logging twice
     if q.data == "no":
         return await q.edit_message_text("Cancelled.")
-    if f is None:
-        return await q.edit_message_text("Nothing to log (already handled).")
+
+    original = q.message.reply_to_message if q.message else None
+    if original is None or not (original.text or "").startswith("/log"):
+        return await q.edit_message_text("Couldn't find the original /log message. Please send it again.")
+
+    # Remove the buttons first, so a quick second tap can't log the flight twice.
+    await q.edit_message_text(q.message.text + "\n\nLogging…")
     try:
+        f = await asyncio.to_thread(parse_log_text, original.text)
         _, msg = await asyncio.to_thread(write_flight, f)
-    except Exception as e:   # keep the bot alive if Google is unreachable
+    except ValueError as e:
+        return await q.edit_message_text(str(e))
+    except Exception as e:   # Google unreachable: offer the buttons again
         logging.exception("Write failed")
-        ctx.user_data["pending"] = f
-        return await q.edit_message_text(f"Couldn't reach the sheet ({e}). Tap /log again later.")
-    await q.edit_message_text(msg)
+        return await q.edit_message_text(f"{q.message.text}\n\n⚠️ Couldn't reach the sheet ({e}). "
+                                         f"Tap ✅ to try again.", reply_markup=CONFIRM_BUTTONS)
+    await q.edit_message_text(f"{q.message.text}\n\n{msg}")
 
 
 async def retry_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -532,10 +575,8 @@ async def commit_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg)
 
 
-def main():
-    if not ALLOWED_USERS:
-        logging.warning("ALLOWED_USERS is empty: nobody can use the bot. Send /start to get "
-                        "your ID, add it to .env, then restart.")
+def build_application() -> Application:
+    """The bot with all its handlers. Used by both polling (bot.py) and the webhook (app.py)."""
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(CommandHandler("log", log_cmd))
@@ -543,7 +584,24 @@ def main():
     app.add_handler(CommandHandler("commit", commit_cmd))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, page_photo))
     app.add_handler(CallbackQueryHandler(on_button))
-    app.run_polling()
+    return app
+
+
+def main():
+    """Local mode: poll Telegram for messages. For Vercel, see app.py."""
+    if not ALLOWED_USERS:
+        logging.warning("ALLOWED_USERS is empty: nobody can use the bot. Send /start to get "
+                        "your ID, add it to .env, then restart.")
+    # Polling removes any webhook, which would silently take the Vercel bot offline.
+    async def webhook_info():
+        async with Bot(BOT_TOKEN) as b:
+            return await b.get_webhook_info()
+    hook = asyncio.run(webhook_info())
+    if hook.url:
+        raise SystemExit(f"This bot is live on a webhook ({hook.url}).\n"
+                         f"Running it here would switch the live bot off. To test locally anyway, "
+                         f"run:  py set_webhook.py --delete   (and set it again afterwards).")
+    build_application().run_polling()
 
 
 if __name__ == "__main__":

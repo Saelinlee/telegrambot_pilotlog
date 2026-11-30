@@ -1,0 +1,12 @@
+# Never upload secrets to Vercel. Set them as Environment Variables in the dashboard instead.
+.env
+.env.*
+!.env.example
+service_account.json
+*-credentials.json
+credentials*.json
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+tests/
