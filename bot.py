@@ -79,7 +79,8 @@ USAGE = (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 def google_client() -> gspread.Client:
     if GOOGLE_CREDS.startswith("{"):
-        return gspread.service_account_from_dict(json.loads(GOOGLE_CREDS))
+        # strict=False accepts the key even if a host turned its "\n" escapes into real line breaks
+        return gspread.service_account_from_dict(json.loads(GOOGLE_CREDS, strict=False))
     path = GOOGLE_CREDS if os.path.isabs(GOOGLE_CREDS) else os.path.join(HERE, GOOGLE_CREDS)
     if not os.path.exists(path):
         raise SystemExit(f"Google key file not found: {path}. Check GOOGLE_CREDS in .env.")

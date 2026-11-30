@@ -229,6 +229,8 @@ No database is needed: the ✅/❌ step reads the flight back from the `/log` me
    ```
 7. Send `/start` to the bot. If nothing happens, run `py set_webhook.py --info` to see Telegram's last error, and check **Vercel → Logs**.
 
+**If you see `500 FUNCTION_INVOCATION_FAILED` or "Logbook bot can't start":** open the project URL in a browser. It lists what's wrong (missing variable, `GOOGLE_CREDS` set to a file name instead of the JSON content, sheet not shared, etc.) without showing any secret values. For anything else, check **Vercel → your project → Logs**, and look for the last line of the red error.
+
 **Changing environment variables** (e.g. adding someone to `ALLOWED_USERS`) needs a **Redeploy** in Vercel to take effect.
 
 **Testing locally after going live:** `py bot.py` refuses to start while the webhook is set, because polling would switch the live bot off. Run `py set_webhook.py --delete`, test, then run `py set_webhook.py https://...` again.

@@ -15,9 +15,52 @@ import os
 
 from telegram import Update
 
-import bot
-
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
+REQUIRED = ["BOT_TOKEN", "SHEET_ID", "ALLOWED_USERS", "WEBHOOK_SECRET", "GOOGLE_CREDS"]
+
+_bot = None
+
+
+def load_bot():
+    """Import bot.py on first use, so a bad setting shows up as a readable message
+    instead of crashing the whole function (Vercel's FUNCTION_INVOCATION_FAILED)."""
+    global _bot
+    if _bot is None:
+        import bot
+        _bot = bot
+    return _bot
+
+
+def diagnose() -> list:
+    """Problems with the deployment's settings. Never includes secret values."""
+    problems = [f"{k} is not set in Vercel → Settings → Environment Variables"
+                for k in REQUIRED if not os.environ.get(k, "").strip()]
+    creds = os.environ.get("GOOGLE_CREDS", "").strip()
+    if creds and not creds.startswith("{"):
+        problems.append("GOOGLE_CREDS must be the whole CONTENT of service_account.json "
+                        "(starting with {), not the file name. The key file isn't uploaded to Vercel.")
+    elif creds:
+        try:
+            info = json.loads(creds, strict=False)
+            missing = [k for k in ("client_email", "private_key") if k not in info]
+            if missing:
+                problems.append(f"GOOGLE_CREDS JSON is missing {', '.join(missing)}: paste the whole file")
+        except ValueError as e:
+            problems.append(f"GOOGLE_CREDS isn't valid JSON ({e.msg} at character {e.pos}). "
+                            f"Copy the whole file again, from the first {{ to the last }}.")
+    if not problems:
+        try:
+            load_bot()
+        except BaseException as e:   # bot.py raises SystemExit for a missing key file
+            name = type(e).__name__
+            hint = {"SpreadsheetNotFound": "SHEET_ID is wrong, or the sheet isn't shared with the "
+                                           "service account's client_email as Editor",
+                    "APIError": "Google refused: check the Sheets and Drive APIs are enabled and the "
+                                "sheet is shared with the service account",
+                    "ModuleNotFoundError": "a package is missing: check requirements.txt is in the repo"}
+            problems.append(f"Starting the bot failed: {name}: {str(e)[:200]}"
+                            + (f"\n  → {hint[name]}" if name in hint else ""))
+    return problems
 
 
 async def _body(receive) -> bytes:
@@ -47,7 +90,11 @@ async def app(scope, receive, send):
     if scope["type"] != "http":
         return
 
-    if scope["method"] == "GET":   # open the URL in a browser to check it's deployed
+    if scope["method"] == "GET":   # open the URL in a browser to check the deployment
+        problems = diagnose()
+        if problems:
+            logging.error("Setup problems: %s", problems)
+            return await _reply(send, 500, "Logbook bot can't start:\n\n- " + "\n- ".join(problems))
         return await _reply(send, 200, "Logbook bot is running.")
     if scope["method"] != "POST":
         return await _reply(send, 405, "Method not allowed")
@@ -64,11 +111,11 @@ async def app(scope, receive, send):
     except ValueError:
         return await _reply(send, 400, "Bad request")
 
-    application = bot.build_application()
     try:
+        application = load_bot().build_application()
         async with application:
             await application.process_update(Update.de_json(data, application.bot))
-    except Exception:
+    except (Exception, SystemExit):
         # Still answer 200: otherwise Telegram keeps re-sending the same message.
         logging.exception("Failed to process update")
     return await _reply(send, 200, "ok")
