@@ -18,6 +18,7 @@ Message format:
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ import gspread
 from dotenv import load_dotenv
 from gspread.utils import rowcol_to_a1
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
@@ -38,7 +40,15 @@ load_dotenv()
 import extract  # noqa: E402  (imported after load_dotenv so it sees OPENAI_API_KEY)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]                        # from BotFather
-SHEET_ID = os.environ["SHEET_ID"]                          # the long ID in the Google Sheet URL
+
+def clean_sheet_id(raw: str) -> str:
+    """Accept the bare ID or the whole sheet URL: '.../spreadsheets/d/<ID>/edit#gid=0' -> '<ID>'."""
+    raw = raw.strip().strip('"').strip("'").strip()
+    m = re.search(r"/spreadsheets/d/([A-Za-z0-9_-]+)", raw)
+    return m.group(1) if m else raw.split("/")[0].split("?")[0].split("#")[0]
+
+
+SHEET_ID = clean_sheet_id(os.environ["SHEET_ID"])          # the ID, or the whole sheet URL
 # Path to the service-account key file (relative to this script, or absolute),
 # or the key's JSON content itself (for hosts where you can't upload a file).
 GOOGLE_CREDS = os.environ.get("GOOGLE_CREDS", "service_account.json").strip()
@@ -463,6 +473,38 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"person running the bot so they can add it to ALLOWED_USERS.")
 
 
+@contextlib.asynccontextmanager
+async def typing(update: Update, ctx):
+    """Show "typing…" under the bot's name until the work inside the block finishes.
+    Telegram clears the status after ~5 s, so it's re-sent every 4 s."""
+    bot = getattr(ctx, "bot", None)
+    chat = getattr(update, "effective_chat", None)
+    if bot is None or chat is None:   # tests, or nothing to show it in
+        yield
+        return
+
+    async def keep_typing():
+        while True:
+            with contextlib.suppress(Exception):
+                await bot.send_chat_action(chat.id, ChatAction.TYPING)
+            await asyncio.sleep(4)
+
+    task = asyncio.create_task(keep_typing())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+def friendly_error(e: BaseException) -> str:
+    """A short explanation of an unexpected error, for the chat."""
+    if isinstance(e, gspread.WorksheetNotFound):
+        return f"The sheet has no tab named '{e}'. Check the tab name (e.g. Remarks)."
+    if isinstance(e, gspread.exceptions.APIError):
+        return "Google Sheets refused the request. Try again in a minute; if it keeps happening, check Vercel → Logs."
+    return f"{type(e).__name__}: {str(e)[:200]}"
+
+
 def parse_log_text(text: str) -> dict:
     """'/log date | marking | ...' -> flight dict. Raises ValueError with a readable message."""
     parts = [p.strip() for p in text.partition(" ")[2].split("|")]
@@ -492,10 +534,18 @@ CONFIRM_BUTTONS = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Log it", call
 async def log_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await update.message.reply_text("Not authorised.")
-    try:
-        f = await asyncio.to_thread(parse_log_text, update.message.text)
-    except ValueError as e:
-        return await update.message.reply_text(str(e))
+    # A placeholder reply appears straight away, so it's clear the message arrived. It's a reply
+    # *to* the /log message: when ✅ is tapped, the bot reads the flight back from that quoted
+    # message, so nothing has to be kept in memory between the two steps (needed on Vercel).
+    status = await update.message.reply_text("⏳ Checking…", do_quote=True)
+    async with typing(update, ctx):
+        try:
+            f = await asyncio.to_thread(parse_log_text, update.message.text)
+        except ValueError as e:
+            return await status.edit_text(str(e))
+        except Exception as e:
+            logging.exception("/log failed")
+            return await status.edit_text(f"⚠️ Couldn't check the flight. {friendly_error(e)}")
 
     mins = minutes_between(f["dep"], f["arr"])
     summary = (
@@ -505,10 +555,7 @@ async def log_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"Block time: {fmt_minutes(mins)}"
         + (f"\nNote: {f['notes']}" if f["notes"] else "")
     )
-    # Reply *to* the /log message. When ✅ is tapped, the bot reads the flight back from that
-    # quoted message, so nothing has to be kept in memory between the two steps. This is what
-    # lets the bot run on serverless hosts such as Vercel.
-    await update.message.reply_text(summary, reply_markup=CONFIRM_BUTTONS, do_quote=True)
+    await status.edit_text(summary, reply_markup=CONFIRM_BUTTONS)
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -524,23 +571,26 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await q.edit_message_text("Couldn't find the original /log message. Please send it again.")
 
     # Remove the buttons first, so a quick second tap can't log the flight twice.
-    await q.edit_message_text(q.message.text + "\n\nLogging…")
+    await q.edit_message_text(q.message.text + "\n\n⏳ Logging…")
     try:
-        f = await asyncio.to_thread(parse_log_text, original.text)
-        _, msg = await asyncio.to_thread(write_flight, f)
+        async with typing(update, ctx):
+            f = await asyncio.to_thread(parse_log_text, original.text)
+            _, msg = await asyncio.to_thread(write_flight, f)
     except ValueError as e:
         return await q.edit_message_text(str(e))
     except Exception as e:   # Google unreachable: offer the buttons again
         logging.exception("Write failed")
-        return await q.edit_message_text(f"{q.message.text}\n\n⚠️ Couldn't reach the sheet ({e}). "
-                                         f"Tap ✅ to try again.", reply_markup=CONFIRM_BUTTONS)
+        return await q.edit_message_text(f"{q.message.text}\n\n⚠️ Couldn't write to the sheet. "
+                                         f"{friendly_error(e)}\nTap ✅ to try again.",
+                                         reply_markup=CONFIRM_BUTTONS)
     await q.edit_message_text(f"{q.message.text}\n\n{msg}")
 
 
 async def retry_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await update.message.reply_text("Not authorised.")
-    msg = await asyncio.to_thread(retry_pending)
+    async with typing(update, ctx):
+        msg = await asyncio.to_thread(retry_pending)
     await update.message.reply_text(msg)
 
 
@@ -554,26 +604,38 @@ async def page_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     else:
         tg_file, mime, compressed = await m.photo[-1].get_file(), "image/jpeg", True
 
-    await m.reply_text("Reading the page…")
-    image = bytes(await tg_file.download_as_bytearray())
+    status = await m.reply_text("⏳ Reading the page… this can take up to a minute.")
     batch = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
     try:
-        page = await asyncio.to_thread(extract.read_page, image, mime, m.caption or "")
-        summary = await asyncio.to_thread(stage_page, page, m.caption or "", batch)
+        async with typing(update, ctx):
+            image = bytes(await tg_file.download_as_bytearray())
+            page = await asyncio.to_thread(extract.read_page, image, mime, m.caption or "")
+            summary = await asyncio.to_thread(stage_page, page, m.caption or "", batch)
     except Exception as e:
         logging.exception("Backfill failed")
-        return await m.reply_text(f"Couldn't process the page ({e}).")
+        return await status.edit_text(f"⚠️ Couldn't process the page. {friendly_error(e)}")
     if compressed:
         summary += "\n\nTip: send pages as a File, not a Photo. Telegram compresses photos, which hurts accuracy."
-    await m.reply_text(summary)
+    await status.edit_text(summary)
 
 
 async def commit_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await update.message.reply_text("Not authorised.")
-    await update.message.reply_text("Writing approved rows…")
-    msg = await asyncio.to_thread(commit_backfill)
+    await update.message.reply_text("⏳ Writing approved rows…")
+    async with typing(update, ctx):
+        msg = await asyncio.to_thread(commit_backfill)
     await update.message.reply_text(msg)
+
+
+async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Any error not handled above: log it and tell the user, instead of staying silent."""
+    logging.error("Error while handling an update", exc_info=ctx.error)
+    msg = update.effective_message if isinstance(update, Update) else None
+    if msg:
+        with contextlib.suppress(Exception):
+            await msg.reply_text(f"⚠️ Something went wrong. {friendly_error(ctx.error)}\n"
+                                 f"Check the sheet before trying again.")
 
 
 def build_application() -> Application:
@@ -585,6 +647,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("commit", commit_cmd))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, page_photo))
     app.add_handler(CallbackQueryHandler(on_button))
+    app.add_error_handler(on_error)
     return app
 
 
