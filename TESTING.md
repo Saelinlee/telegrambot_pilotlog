@@ -24,6 +24,23 @@ For each case, send the message and check the reply and the sheet.
 | 12b | From that account, send `/log ...` | "Not authorised". Nothing written |
 | 12c | Add its ID to `.env`, restart the bot, send `/log` again | Works |
 
+## Fill-in card
+
+| # | Do | Expect |
+|---|---|---|
+| C1 | `/start` | A ✈️ Log flight button appears under the text box |
+| C2 | Tap ✈️ Log flight | A card with Date, Tail, Captain, Capacity, Route, Times, Note. No Save button yet |
+| C3 | 📅 Date → Type a date → `3-Nov-26` | Card moves to the bottom showing 03-Nov-26, Date ✓ |
+| C4 | 🛩 Tail → 9V-NCM | Shows 9V-NCM (A321 NEO) |
+| C5 | 👨‍✈️ Captain → type a name | Name in capitals |
+| C6 | 🎖 Capacity → P1 U/S, 🛫 Route → `WSSS VVTS`, 🕐 Times → `2303 0106` | Block 2:03 shown, ✅ Save appears |
+| C7 | ✅ Save | "Logged in NOV 26, row …". Row in the sheet; K shows 2:03 |
+| C8 | ➕ Next sector | New card: date 04-Nov-26, same tail and captain, route VVTS → WSSS |
+| C9 | Type `2460 0100` when asked for times | "⚠️ Can't read time" and it asks again |
+| C10 | Tap a button on an older card | "This card is out of date" |
+| C11 | Save the same flight twice | "Already logged". No second row |
+| C12 | Check the sheet's tab list | `Drafts` exists and is hidden |
+
 ## Backfill (paper pages)
 
 | # | Do | Expect |

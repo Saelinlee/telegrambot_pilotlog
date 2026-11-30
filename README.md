@@ -33,7 +33,9 @@ For a short-haul airline first officer, that means three or four entries on a ty
 
 ## What it does
 
-- `/log` a flight from Telegram, using a fixed format
+- Logs a flight with a **fill-in card**: tap a field, pick from buttons or type a short value, check the summary, tap Save
+- Remembers recent tails and captains as buttons, and pre-fills the return leg with **➕ Next sector**
+- Also accepts the whole flight in one `/log …` message, for people who prefer typing
 - Looks up the aircraft type from the tail number
 - Shows a summary with block time and asks you to confirm before writing
 - Writes into the correct month tab (columns B–J only)
@@ -42,15 +44,46 @@ For a short-haul airline first officer, that means three or four entries on a ty
 - Saves personal notes to a separate `Notes` tab, so they never appear on the printout
 - Reads photos of old paper logbook pages into a `Backfill` review tab, then writes approved rows with `/commit`
 
+## Logging a flight
+
+Send `/start` once: a **✈️ Log flight** button appears under the text box and stays there.
+
+Tap it (or send `/log`) and a card appears. Tap each field:
+
+| Field | How it's filled |
+|---|---|
+| 📅 Date | **Today** (UTC), or **Type a date** for older flights: `3-Nov-26`, `03/11/26` |
+| 🛩 Tail | A recent tail, the full list from `Remarks`, or type it (`NCM` works for `9V-NCM`) |
+| 👨‍✈️ Captain | A recent captain, or type the name (first time) |
+| 🎖 Capacity | **P1 U/S** or **P2** |
+| 🛫 Route | **↩ return of the last leg**, or type `WSSS VVTS` |
+| 🕐 Times | Type departure and arrival in UTC: `2303 0106` |
+| 📝 Note | Optional. Saved to the `Notes` tab, never printed |
+
+**✅ Save** appears once every field is filled, with the block time shown. After saving, **➕ Next sector** starts the return leg with the tail, captain and reversed route already filled in, and the date moved to the next day if the flight crossed midnight UTC. Only capacity and times are left.
+
+Nothing is written until Save. A half-filled card is kept in a hidden `Drafts` tab (one row per pilot), so it survives between taps on Vercel. Tapping buttons on an old card shows "out of date" instead of changing anything.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `/start` or `/help` | Shows your Telegram ID and the message format |
-| `/log ...` | Logs a flight (see format below) |
+| `/start` or `/help` | Shows your Telegram ID, the help text and the ✈️ Log flight button |
+| `/log` | Opens the fill-in card |
+| `/log date \| … ` | Logs a whole flight in one message (format below) |
 | `/retry` | Writes flights waiting in `Pending` after a new month tab is added |
 | *(send a page image)* | Transcribes a paper logbook page into the `Backfill` tab |
 | `/commit` | Writes every `Backfill` row with Status `OK` into its month tab |
+
+To show these in Telegram's menu, in **@BotFather → /mybots → your bot → Edit Bot → Edit Commands**, send:
+```
+log - Log a flight
+retry - Retry pending flights
+commit - Write approved backfill rows
+help - How to use the bot
+```
+
+### One-message shortcut
 
 **Format (all times UTC, fields separated by `|`):**
 ```
@@ -92,7 +125,7 @@ The Google Sheet has **one tab per month**, plus a few helper tabs:
 |---|---|
 | `MAR 26`, `APR 26`, `MAY 26`… | One month of the printed logbook each |
 | `Remarks` | Column A = aircraft type, column B = marking (row 1 = headers) |
-| `Pending`, `Notes`, `Backfill` | Created automatically by the bot; not printed |
+| `Pending`, `Notes`, `Backfill`, `Drafts` | Created automatically by the bot; not printed (`Drafts` is hidden) |
 
 Each month tab needs:
 1. **The name `MMM YY`** in capitals, e.g. `APR 26`. The bot also accepts `Apr 26` or `APR-26`, but keep them consistent.
