@@ -33,9 +33,8 @@ For a short-haul airline first officer, that means three or four entries on a ty
 
 ## What it does
 
-- Logs a flight with a **fill-in card**: tap a field, pick from buttons or type a short value, check the summary, tap Save
-- Remembers recent tails and captains as buttons, and pre-fills the return leg with **➕ Next sector**
-- Also accepts the whole flight in one `/log …` message, for people who prefer typing
+- Logs a flight from **one message** in any order, asks only for what's missing, and shows flight time and the day/night split before Save
+- Pre-fills the return leg with **➕ Next sector**
 - Looks up the aircraft type from the tail number
 - Shows a summary with block time and asks you to confirm before writing
 - Writes into the correct month tab (columns B–J only)
@@ -46,31 +45,45 @@ For a short-haul airline first officer, that means three or four entries on a ty
 
 ## Logging a flight
 
-Send `/start` once: a **✈️ Log flight** button appears under the text box and stays there.
+Send the whole flight in **one message**, in any order (times UTC):
+```
+3/11 NCM P1 WSSS-VVTS 2303-0106 Khor Yong Kok
+```
+| Part | Written as | Notes |
+|---|---|---|
+| Date | `3/11`, `3-Nov`, `3/11/26` | Leave it out for the latest departure. No year = this year, or last year if that would be in the future |
+| Tail | `NCM` or `9V-NCM` | Must be in `Remarks`; the type is looked up |
+| Capacity | `P1` or `P2` | `P1` is saved as `P1 U/S` |
+| Route | `WSSS-VVTS` | **Joined with `-`**, so names like KHOR or LIAN aren't mistaken for airports |
+| Times | `2303-0106` | Joined with `-`. `2303 0106` also works |
+| Captain | `Khor Yong Kok` | Whatever is left over. `Capt` is ignored |
+| Note | `note: gusty landing` | Optional, at the end. Goes to the `Notes` tab, never printed |
 
-Tap it (or send `/log`) and a card appears. Tap each field:
+If something is missing, the bot lists what it understood and asks for **just the missing parts**. When everything is there, it shows:
+```
+✈️ WSSS → VVTS
+🛩 A321 NEO 9V-NCM · P1 U/S · Capt KHOR YONG KOK
+🕐 3-Nov 23:03 → 4-Nov 01:06 UTC
 
-| Field | How it's filled |
-|---|---|
-| 📅 Date | **Today** (UTC), or **Type a date** for older flights: `3-Nov-26`, `03/11/26` |
-| 🛩 Tail | A recent tail, the full list from `Remarks`, or type it (`NCM` works for `9V-NCM`) |
-| 👨‍✈️ Captain | A recent captain, or type the name (first time) |
-| 🎖 Capacity | **P1 U/S** or **P2** |
-| 🛫 Route | **↩ return of the last leg**, or type `WSSS VVTS` |
-| 🕐 Times | Type departure and arrival in UTC: `2303 0106` |
-| 📝 Note | Optional. Saved to the `Notes` tab, never printed |
+⏱ Flight time: 2 h 03 min
+   Day 2:03 · Night 0:00
+[✅ Save] [✏️ Edit] [❌ Cancel]
+```
+Nothing is written until **Save**. **Edit** takes just the part to change (e.g. `P2` or `0208-0406`). After saving, **➕ Next sector** starts the return leg with the tail, captain and reversed route filled in, so only capacity and times are left.
 
-**✅ Save** appears once every field is filled, with the block time shown. After saving, **➕ Next sector** starts the return leg with the tail, captain and reversed route already filled in, and the date moved to the next day if the flight crossed midnight UTC. Only capacity and times are left.
+**Checks:** same From/To blocks saving. A flight over 16 hours (usually swapped times), a future date, or a leg that doesn't start where the last one ended shows a ⚠️ warning but can still be saved.
 
-Nothing is written until Save. A half-filled card is kept in a hidden `Drafts` tab (one row per pilot), so it survives between taps on Vercel. Tapping buttons on an old card shows "out of date" instead of changing anything.
+**Day/night in the summary** uses the same rule as the sheet (night = 11:00–23:00 UTC, `NIGHT_START`/`NIGHT_END` in `bot.py`). If you change one, change the other; `tests/test_form.py` checks them against known flights.
+
+The pending flight is kept in a hidden `Drafts` tab (one row per pilot), so it survives between messages on Vercel.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `/start` or `/help` | Shows your Telegram ID, the help text and the ✈️ Log flight button |
-| `/log` | Opens the fill-in card |
-| `/log date \| … ` | Logs a whole flight in one message (format below) |
+| `/log` | Shows the one-message format (or send the flight straight away) |
+| `/log date \| … ` | The older pipe-separated format, still accepted (below) |
 | `/retry` | Writes flights waiting in `Pending` after a new month tab is added |
 | *(send a page image)* | Transcribes a paper logbook page into the `Backfill` tab |
 | `/commit` | Writes every `Backfill` row with Status `OK` into its month tab |
@@ -83,7 +96,7 @@ commit - Write approved backfill rows
 help - How to use the bot
 ```
 
-### One-message shortcut
+### Older pipe format (still accepted)
 
 **Format (all times UTC, fields separated by `|`):**
 ```

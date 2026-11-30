@@ -77,11 +77,9 @@ TIME_COLS = [("day_in_charge", "Day P1"), ("day_second", "Day P2"),
              ("night_in_charge", "Night P1"), ("night_second", "Night P2")]
 
 USAGE = (
-    "✈️ Tap Log flight (or send /log) and fill in the card. All times UTC.\n\n"
-    "Shortcut, all in one message:\n"
-    "/log date | marking | captain | capacity | from | to | dep | arr | notes\n\n"
-    "Example:\n"
-    "/log 3-Apr-26 | 9V-NCM | KHOR YONG KOK | P1 U/S | WSSS | VVTS | 2303 | 0106 | Gusty on landing\n\n"
+    "✈️ Log a flight in one message (all times UTC), e.g.\n"
+    "3/11 NCM P1 WSSS-VVTS 2303-0106 Khor Yong Kok\n"
+    "Tap ✈️ Log flight or send /log for the full guide.\n\n"
     "/retry  - write flights waiting in Pending (after adding a new month tab)\n\n"
     "Backfill old paper pages:\n"
     "Send a page photo as a File (not a compressed photo), with the year as the caption, "
@@ -533,98 +531,56 @@ def parse_log_text(text: str) -> dict:
     return f
 
 
-CONFIRM_BUTTONS = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Log it", callback_data="ok"),
-                                         InlineKeyboardButton("❌ Cancel", callback_data="no")]])
-
-
-async def log_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not allowed(update):
-        return await update.message.reply_text("Not authorised.")
-    details = update.message.text.partition(" ")[2].strip()
-    if not details or details.lower() == "start":
-        return await start_form(update, ctx)      # the fill-in card
-    # A placeholder reply appears straight away, so it's clear the message arrived. It's a reply
-    # *to* the /log message: when ✅ is tapped, the bot reads the flight back from that quoted
-    # message, so nothing has to be kept in memory between the two steps (needed on Vercel).
-    status = await update.message.reply_text("⏳ Checking…", do_quote=True)
-    async with typing(update, ctx):
-        try:
-            f = await asyncio.to_thread(parse_log_text, update.message.text)
-        except ValueError as e:
-            return await status.edit_text(str(e))
-        except Exception as e:
-            logging.exception("/log failed")
-            return await status.edit_text(f"⚠️ Couldn't check the flight. {friendly_error(e)}")
-
-    mins = minutes_between(f["dep"], f["arr"])
-    summary = (
-        f"{f['date']:%d-%b-%y}  {f['type']} {f['marking']}\n"
-        f"Captain: {f['captain']}  ({f['capacity']})\n"
-        f"{f['from']} → {f['to']}   {f['dep']}–{f['arr']} UTC\n"
-        f"Block time: {fmt_minutes(mins)}"
-        + (f"\nNote: {f['notes']}" if f["notes"] else "")
-    )
-    await status.edit_text(summary, reply_markup=CONFIRM_BUTTONS)
-
-
-async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    if not allowed(update):
-        return
-    if q.data == "no":
-        return await q.edit_message_text("Cancelled.")
-
-    original = q.message.reply_to_message if q.message else None
-    if original is None or not (original.text or "").startswith("/log"):
-        return await q.edit_message_text("Couldn't find the original /log message. Please send it again.")
-
-    # Remove the buttons first, so a quick second tap can't log the flight twice.
-    await q.edit_message_text(q.message.text + "\n\n⏳ Logging…")
-    try:
-        async with typing(update, ctx):
-            f = await asyncio.to_thread(parse_log_text, original.text)
-            _, msg = await asyncio.to_thread(write_flight, f)
-    except ValueError as e:
-        return await q.edit_message_text(str(e))
-    except Exception as e:   # Google unreachable: offer the buttons again
-        logging.exception("Write failed")
-        return await q.edit_message_text(f"{q.message.text}\n\n⚠️ Couldn't write to the sheet. "
-                                         f"{friendly_error(e)}\nTap ✅ to try again.",
-                                         reply_markup=CONFIRM_BUTTONS)
-    await q.edit_message_text(f"{q.message.text}\n\n{msg}")
-
-
 # ======================================================================================
-# Fill-in card: /log (no details) or the "✈️ Log flight" button opens a card with one
-# button per field. Taps pick from choices; a few fields are typed. The half-filled card
-# is kept in a hidden "Drafts" tab (one row per pilot), because on Vercel nothing stays
-# in memory between taps.
+# Logging a flight in one message.
+#
+#   3/11 NCM P1 WSSS-VVTS 2303-0106 Khor Yong Kok
+#
+# Every field except the captain has a recognisable shape (date, tail, P1/P2, route joined
+# with "-", times joined with "-"), so the order doesn't matter and whatever is left over is
+# the captain's name. Missing fields are asked for one reply at a time. Nothing is written
+# until ✅ Save. The pending flight is kept in a hidden "Drafts" tab (one row per pilot),
+# because on Vercel nothing stays in memory between messages.
 # ======================================================================================
 LOG_BUTTON = "✈️ Log flight"
 DRAFTS_TAB = "Drafts"
 DRAFTS_HEADER = ["Telegram ID", "Draft (used by the bot, don't edit)", "Updated (UTC)"]
-FIELDS = ["date", "marking", "captain", "capacity", "from", "to", "dep", "arr"]
-RECENT_MAX = 6
-PROMPTS = {
-    "date": "👉 Type the date (UTC), e.g. 3-Nov-26 or 03/11/26",
-    "marking": "👉 Type the tail, e.g. 9V-NCM or just NCM",
-    "captain": "👉 Type the captain's name",
-    "route": "👉 Type the route, e.g. WSSS VVTS",
-    "times": "👉 Type departure and arrival (UTC), e.g. 2303 0106",
-    "note": "👉 Type a note (optional, not printed)",
-}
-MENU_HINT = {"marking": "👉 Pick the tail", "captain": "👉 Pick the captain",
-             "capacity": "👉 Pick your capacity", "date": "👉 Pick the date",
-             "route": "👉 Pick or type the route"}
+FIELDS = ["date", "marking", "capacity", "from", "dep", "captain"]   # in the order they're asked for
+NEED_HINT = {"date": "date (e.g. 3/11)", "marking": "tail (e.g. NCM)", "capacity": "P1 or P2",
+             "from": "route (e.g. WSSS-VVTS)", "dep": "times (e.g. 2303-0106)",
+             "captain": "captain's name"}
+LONG_FLIGHT_MIN = 16 * 60   # longer than this is almost always a typo
+# Night = 11:00-23:00 UTC. MUST match the formula in the sheet's K-N columns (the tests check both
+# give the same split for the same flights). Change both together.
+NIGHT_START, NIGHT_END = 11 * 60, 23 * 60
+MONTHS = {m: i for i, m in enumerate(
+    ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], start=1)}
+
+TEMPLATE_TEXT = (
+    "✈️ Send the flight in one message (times UTC):\n\n"
+    "3/11 NCM P1 WSSS-VVTS 2303-0106 Khor Yong Kok\n\n"
+    "• Date: 3/11 or 3-Nov (leave it out for the latest flight)\n"
+    "• Tail: NCM or 9V-NCM\n"
+    "• P1 or P2\n"
+    "• Route: WSSS-VVTS (joined with -)\n"
+    "• Times: 2303-0106\n"
+    "• Captain: any order; whatever's left is the name\n"
+    "• Note (optional, not printed): add  note: gusty landing"
+)
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def empty_flight() -> dict:
+    return {k: "" for k in ["date", "marking", "type", "captain", "capacity", "from", "to",
+                            "dep", "arr", "notes"]}
 
 
 def blank_draft(old: dict | None = None) -> dict:
-    old = old or {}
-    return {"f": {k: "" for k in FIELDS + ["type", "notes"]}, "awaiting": None,
-            "card": None, "chat": None, "menu": None,
-            "recent_tails": old.get("recent_tails", []), "recent_capts": old.get("recent_capts", []),
-            "last": old.get("last")}
+    return {"f": empty_flight(), "active": False, "card": None, "chat": None,
+            "last": (old or {}).get("last")}
 
 
 # ---------- Drafts tab ----------
@@ -640,51 +596,219 @@ def drafts_ws():
 
 def load_draft(uid: int):
     """(row number or None, draft dict)."""
-    ws = drafts_ws()
-    for n, r in enumerate(ws.get_all_values()[1:], start=2):
+    for n, r in enumerate(drafts_ws().get_all_values()[1:], start=2):
         if cell(r, 0) == str(uid):
             try:
                 d = json.loads(cell(r, 1))
-                base = blank_draft(d)
-                base.update(d)
-                return n, base
             except ValueError:
                 return n, blank_draft()
+            base = blank_draft(d)
+            base.update(d)
+            base["f"] = {**empty_flight(), **d.get("f", {})}
+            return n, base
     return None, blank_draft()
 
 
 def save_draft(uid: int, row, draft: dict):
+    values = [str(uid), json.dumps(draft, ensure_ascii=False), now_utc().strftime("%Y-%m-%d %H:%M")]
     ws = drafts_ws()
-    values = [str(uid), json.dumps(draft, ensure_ascii=False),
-              datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")]
     if row:
         ws.update(range_name=f"A{row}:C{row}", values=[values], value_input_option="RAW")
     else:
         ws.append_row(values, value_input_option="RAW")
 
 
-# ---------- Card ----------
-def complete(f: dict) -> bool:
-    return all(f.get(k) for k in FIELDS) and bool(f.get("type"))
+_fleet_cache = {"map": None, "at": 0.0}
 
 
-def card_text(d: dict, prompt: str = "") -> str:
-    f = d["f"]
+def fleet() -> dict:
+    """Marking -> type, cached for 5 minutes so each message doesn't re-read the sheet."""
+    if _fleet_cache["map"] is None or time.time() - _fleet_cache["at"] > 300:
+        _fleet_cache["map"], _fleet_cache["at"] = aircraft_map(), time.time()
+    return _fleet_cache["map"]
+
+
+# ---------- Reading a free-form message ----------
+def _date_token(t: str, today: date):
+    if t in ("TODAY", "YESTERDAY"):
+        return today - timedelta(days=1 if t == "YESTERDAY" else 0)
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    if m:
+        y, mo, d = map(int, m.groups())
+    else:
+        m = (re.fullmatch(r"(\d{1,2})[/.](\d{1,2})(?:[/.](\d{2}|\d{4}))?", t)
+             or re.fullmatch(r"(\d{1,2})-(\d{1,2})-(\d{2}|\d{4})", t))
+        if m:
+            d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
+        else:
+            m = re.fullmatch(r"(\d{1,2})-?([A-Z]{3})(?:-?(\d{2}|\d{4}))?", t)
+            if not m or m.group(2) not in MONTHS:
+                return None
+            d, mo, y = int(m.group(1)), MONTHS[m.group(2)], m.group(3)
+        y = int(y) if y else None
+        if y is not None and y < 100:
+            y += 2000
+    try:
+        if y is None:   # no year: this year, unless that's in the future (old flights in January)
+            guess = date(today.year, mo, d)
+            return guess if guess <= today + timedelta(days=1) else date(today.year - 1, mo, d)
+        return date(y, mo, d)
+    except ValueError:
+        return None
+
+
+def _time(t: str) -> str:
+    return parse_time(t if ":" in t else t.zfill(4))
+
+
+def parse_free(text: str, tails: dict, today: date) -> tuple:
+    """Read a flight from free text. Returns (fields found, problems)."""
+    found, problems = {}, []
+    m = re.search(r"(?i)\bnote\s*:|//", text)
+    if m:
+        found["notes"] = text[m.end():].strip()[:200]
+        text = text[:m.start()]
+    text = re.sub(r"[|,;]", " ", text.upper())
+    text = re.sub(r"\bP1\s*U\s*/\s*S\b", "P1", text)
+    text = re.sub(r"\s*[–→>]\s*|\s+-\s+", "-", text)      # "WSSS → VVTS", "2303 - 0106"
+    suffix = {t.split("-")[-1]: t for t in tails}
+    lone_times, leftover = [], []
+
+    for tok in text.split():
+        if re.fullmatch(r"(\d{1,2}:?\d{2})-(\d{1,2}:?\d{2})", tok):
+            a, b = tok.split("-")
+            try:
+                found["dep"], found["arr"] = _time(a), _time(b)
+            except ValueError as e:
+                problems.append(str(e))
+        elif re.fullmatch(r"[A-Z]{4}-[A-Z]{4}", tok):
+            found["from"], found["to"] = tok.split("-")
+        elif tok in ("P1", "P2"):
+            found["capacity"] = "P1 U/S" if tok == "P1" else "P2"
+        elif tok.replace("-", "") in {t.replace("-", "") for t in tails} or tok in suffix:
+            full = tok if tok in tails else suffix.get(tok) or next(
+                t for t in tails if t.replace("-", "") == tok.replace("-", ""))
+            found["marking"], found["type"] = full, tails[full]
+        elif re.fullmatch(r"\d{1,2}:\d{2}|\d{3,4}", tok):
+            lone_times.append(tok)
+        elif (d := _date_token(tok, today)) is not None:
+            found["date"] = d.isoformat()
+        elif re.fullmatch(r"9V-?[A-Z]{3}", tok):
+            problems.append(f"{tok} isn't in the {AIRCRAFT_TAB} tab. Check the tail, or add it there first.")
+        elif tok in ("CAPT", "CAPT.", "CAPTAIN"):
+            continue
+        elif re.search(r"\d", tok) or not re.fullmatch(r"[A-Z.'/-]+", tok):
+            problems.append(f"Couldn't read '{tok}'.")
+        else:
+            leftover.append(tok)
+
+    if lone_times:
+        if len(lone_times) == 2 and "dep" not in found:
+            try:
+                found["dep"], found["arr"] = _time(lone_times[0]), _time(lone_times[1])
+            except ValueError as e:
+                problems.append(str(e))
+        else:
+            problems.append(f"Couldn't read {' '.join(lone_times)}: write times as 2303-0106.")
+    if leftover:
+        name = " ".join(leftover)
+        if len(name) > 40:
+            problems.append("The captain's name looks too long. Check the message.")
+        else:
+            found["captain"] = name
+    return found, problems
+
+
+def missing(f: dict) -> list:
+    return [k for k in FIELDS if not f.get(k)]
+
+
+# ---------- Times and the day/night split ----------
+def night_minutes(dep: str, arr: str) -> int:
+    """Minutes inside the night window, the same rule as the sheet's formula."""
+    d = int(dep[:2]) * 60 + int(dep[3:])
+    a = d + minutes_between(dep, arr)
+    total = 0
+    for start, end in ((NIGHT_START, NIGHT_END), (NIGHT_START + 1440, NIGHT_END + 1440)):
+        total += max(0, min(a, end) - max(d, start))
+    return total
+
+
+def hours_words(m: int) -> str:
+    return f"{m // 60} h {m % 60:02d} min"
+
+
+def latest_departure_date(dep: str) -> date:
+    """With no date given: today (UTC), or yesterday if that departure time hasn't happened yet."""
+    now = now_utc()
+    today = now.date()
+    return today if dep <= now.strftime("%H:%M") else today - timedelta(days=1)
+
+
+def check_flight(f: dict, last) -> tuple:
+    """(blocking errors, warnings) for a complete flight."""
+    errors, warnings = [], []
+    if f["from"] == f["to"]:
+        errors.append("From and To are the same airport.")
+    for code in (f["from"], f["to"]):
+        try:
+            parse_airport(code)
+        except ValueError as e:
+            errors.append(str(e))
+    block = minutes_between(f["dep"], f["arr"])
+    if block == 0:
+        errors.append("Departure and arrival are the same time.")
+    elif block > LONG_FLIGHT_MIN:
+        warnings.append(f"{hours_words(block)} is unusually long. Are the times the right way round?")
+    if datetime.strptime(f["date"], "%Y-%m-%d").date() > now_utc().date() + timedelta(days=1):
+        warnings.append("The date is in the future.")
+    if last and last.get("to") and f["from"] != last["to"]:
+        warnings.append(f"Your last flight ended at {last['to']}, this one starts at {f['from']}.")
+    return errors, warnings
+
+
+def short_date(iso_or_date, show_year: bool) -> str:
+    d = iso_or_date if isinstance(iso_or_date, date) else datetime.strptime(iso_or_date, "%Y-%m-%d").date()
+    return f"{d.day}-{d:%b}" + (f"-{d:%y}" if show_year else "")
+
+
+def summary_text(f: dict, warnings=(), heading: str = "") -> str:
+    dep_date = datetime.strptime(f["date"], "%Y-%m-%d").date()
+    block = minutes_between(f["dep"], f["arr"])
+    arr_date = dep_date + timedelta(days=1 if f["arr"] < f["dep"] else 0)
+    show_year = not (dep_date.year == arr_date.year == now_utc().year)
+    night = night_minutes(f["dep"], f["arr"])
+    lines = ([heading, ""] if heading else []) + [
+        f"✈️ {f['from']} → {f['to']}",
+        f"🛩 {f['type']} {f['marking']} · {f['capacity']} · Capt {f['captain']}",
+        f"🕐 {short_date(dep_date, show_year)} {f['dep']} → {short_date(arr_date, show_year)} {f['arr']} UTC",
+        "",
+        f"⏱ Flight time: {hours_words(block)}",
+        f"   Day {fmt_minutes(block - night)} · Night {fmt_minutes(night)}",
+    ]
+    if f.get("notes"):
+        lines.append(f"📝 {f['notes']}")
+    if warnings:
+        lines += [""] + [f"⚠️ {w}" for w in warnings]
+    return "\n".join(lines)
+
+
+def progress_text(f: dict, problems=()) -> str:
+    """What's been understood so far, and what's still needed."""
     dash = "—"
-    date_s = datetime.strptime(f["date"], "%Y-%m-%d").strftime("%d-%b-%y") if f["date"] else dash
-    tail = f"{f['marking']} ({f['type']})" if f["marking"] else dash
     route = f"{f['from']} → {f['to']}" if f["from"] else dash
-    times = dash
-    if f["dep"]:
-        times = f"{f['dep']} → {f['arr']}   (block {fmt_minutes(minutes_between(f['dep'], f['arr']))})"
-    lines = ["✈️ New flight  ·  all times UTC", "",
-             f"📅 Date:  {date_s}", f"🛩 Tail:  {tail}", f"👨‍✈️ Captain:  {f['captain'] or dash}",
-             f"🎖 Capacity:  {f['capacity'] or dash}", f"🛫 Route:  {route}", f"🕐 Times:  {times}",
-             f"📝 Note:  {f['notes'] or dash}"]
-    if prompt:
-        lines += ["", prompt]
-    elif complete(f):
-        lines += ["", "Check everything, then tap ✅ Save."]
+    times = f"{f['dep']} → {f['arr']}" if f["dep"] else dash
+    date_s = short_date(f["date"], True) if f["date"] else "— (latest flight, if left out)"
+    tail = f"{f['marking']} ({f['type']})" if f["marking"] else dash
+    lines = ["✈️ Got it so far:", "",
+             f"📅 {date_s}", f"🛩 {tail}", f"🎖 {f['capacity'] or dash}", f"🛫 {route}",
+             f"🕐 {times}", f"👨‍✈️ {f['captain'] or dash}"]
+    if f.get("notes"):
+        lines.append(f"📝 {f['notes']}")
+    lines += [f"⚠️ {p}" for p in problems]
+    need = [NEED_HINT[k] for k in missing(f) if k != "date"]
+    if need:
+        lines += ["", "Still need: " + ", ".join(need) + ". Reply with just those."]
     return "\n".join(lines)
 
 
@@ -692,116 +816,61 @@ def btn(label: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(label, callback_data=data)
 
 
-def main_keyboard(d: dict) -> InlineKeyboardMarkup:
-    f = d["f"]
-    tick = lambda ok: " ✓" if ok else ""
-    rows = [[btn("📅 Date" + tick(f["date"]), "f:date"), btn("🛩 Tail" + tick(f["marking"]), "f:tail")],
-            [btn("👨‍✈️ Captain" + tick(f["captain"]), "f:capt"), btn("🎖 Capacity" + tick(f["capacity"]), "f:cap")],
-            [btn("🛫 Route" + tick(f["from"]), "f:route"), btn("🕐 Times" + tick(f["dep"]), "f:times")],
-            [btn("📝 Note" + tick(f["notes"]), "f:note")]]
-    last = [btn("✅ Save", "form:save")] if complete(f) else []
-    rows.append(last + [btn("❌ Cancel", "form:cancel")])
-    return InlineKeyboardMarkup(rows)
+CONFIRM_KB = InlineKeyboardMarkup([[btn("✅ Save", "form:save"), btn("✏️ Edit", "form:edit")],
+                                   [btn("❌ Cancel", "form:cancel")]])
+CANCEL_KB = InlineKeyboardMarkup([[btn("❌ Cancel", "form:cancel")]])
 
 
-def menu_keyboard(d: dict, menu: str) -> InlineKeyboardMarkup:
-    back = [btn("⬅ Back", "form:back")]
-    if menu == "date":
-        today = datetime.now(timezone.utc).date()
-        return InlineKeyboardMarkup([[btn(f"Today · {today:%d-%b-%y}", "v:date:today")],
-                                     [btn("⌨️ Type a date", "v:date:type")], back])
-    if menu == "tail":
-        tails = d["recent_tails"]
-        rows = [[btn(t, f"v:tail:{t}") for t in tails[i:i + 3]] for i in range(0, len(tails), 3)]
-        rows += [[btn("📋 All tails", "v:tail:*all"), btn("⌨️ Type", "v:tail:*type")], back]
-        return InlineKeyboardMarkup(rows)
-    if menu == "alltails":
-        tails = sorted(aircraft_map())
-        rows = [[btn(t, f"v:tail:{t}") for t in tails[i:i + 3]] for i in range(0, len(tails), 3)]
-        back_to = "f:tail" if d["recent_tails"] else "form:back"
-        return InlineKeyboardMarkup(rows + [[btn("⌨️ Type", "v:tail:*type"), btn("⬅ Back", back_to)]])
-    if menu == "capt":
-        capts = d["recent_capts"]
-        rows = [[btn(c.title(), f"v:capt:{i}")] for i, c in enumerate(capts)]
-        return InlineKeyboardMarkup(rows + [[btn("⌨️ Type a name", "v:capt:*type")], back])
-    if menu == "cap":
-        return InlineKeyboardMarkup([[btn("P1 U/S", "v:cap:P1 U/S"), btn("P2", "v:cap:P2")], back])
-    if menu == "route":
-        rows = []
-        last = d.get("last")
-        if last:
-            rows.append([btn(f"↩ {last['to']} → {last['from']}", "v:route:ret")])
-        return InlineKeyboardMarkup(rows + [[btn("⌨️ Type route", "v:route:*type")], back])
-    return InlineKeyboardMarkup([back])
-
-
-async def safe_edit(q, text: str, markup=None):
-    """Edit the card, ignoring Telegram's 'message is not modified' error."""
-    try:
-        await q.edit_message_text(text, reply_markup=markup)
-    except Exception as e:
-        if "not modified" not in str(e).lower():
-            raise
-
-
-async def send_card(update: Update, ctx, uid: int, row, d: dict, prompt: str = "", markup=None):
-    """Post the card as a new message at the bottom of the chat and remove the previous card."""
+async def respond(update: Update, ctx, uid: int, row, d: dict, text: str, markup):
+    """Post a reply, take the buttons off the previous one, and remember which message is current."""
     old = d.get("card")
-    msg = await update.effective_message.reply_text(card_text(d, prompt), reply_markup=markup or main_keyboard(d))
-    if old and getattr(ctx, "bot", None) and d.get("chat"):
+    msg = await update.effective_message.reply_text(text, reply_markup=markup)
+    if old and d.get("chat") and getattr(ctx, "bot", None):
         with contextlib.suppress(Exception):
-            await ctx.bot.delete_message(d["chat"], old)
-    d["card"], d["chat"] = msg.message_id, update.effective_chat.id if update.effective_chat else None
+            await ctx.bot.edit_message_reply_markup(d["chat"], old, reply_markup=None)
+    d["card"] = msg.message_id if markup else None
+    d["chat"] = update.effective_chat.id if update.effective_chat else d.get("chat")
     await asyncio.to_thread(save_draft, uid, row, d)
 
 
-async def start_form(update: Update, ctx, prefill_from_last: bool = False):
+async def show_draft(update: Update, ctx, uid: int, row, d: dict, problems=()):
+    """Either the full confirmation (all fields known) or the list of what's still needed."""
+    f = d["f"]
+    if not f["date"] and f["dep"] and not [k for k in missing(f) if k != "date"]:
+        f["date"] = latest_departure_date(f["dep"]).isoformat()
+    if missing(f) or problems:
+        return await respond(update, ctx, uid, row, d, progress_text(f, problems), CANCEL_KB)
+    errors, warnings = check_flight(f, d.get("last"))
+    if errors:
+        f_text = progress_text(f, errors).replace("Got it so far", "Please fix")
+        return await respond(update, ctx, uid, row, d, f_text, CANCEL_KB)
+    await respond(update, ctx, uid, row, d, summary_text(f, warnings, "Check, then Save:"), CONFIRM_KB)
+
+
+async def take_message(update: Update, ctx, text: str, *, new: bool):
+    """Merge a message into the pilot's pending flight (or start one) and show the result."""
     uid = update.effective_user.id
-    async with typing(update, ctx):
-        row, old = await asyncio.to_thread(load_draft, uid)
-    d = blank_draft(old)
+    try:
+        async with typing(update, ctx):
+            row, d = await asyncio.to_thread(load_draft, uid)
+            tails = await asyncio.to_thread(fleet)
+    except Exception as e:
+        logging.exception("Couldn't read the sheet")
+        return await update.effective_message.reply_text(f"⚠️ Couldn't read the sheet. {friendly_error(e)}")
+    if new or not d["active"]:
+        d["f"], d["active"] = empty_flight(), True
+    found, problems = parse_free(text, tails, now_utc().date())
+    d["f"].update(found)
+    await show_draft(update, ctx, uid, row, d, problems)
+
+
+async def show_template(update: Update, ctx):
+    uid = update.effective_user.id
+    row, d = await asyncio.to_thread(load_draft, uid)
+    d["f"], d["active"] = empty_flight(), True
     last = d.get("last")
-    if prefill_from_last and last:
-        d["f"].update(date=last["arr_date"], marking=last["marking"], type=last["type"],
-                      captain=last["captain"], **{"from": last["to"]}, to=last["from"])
-    d["card"], d["chat"] = old.get("card"), old.get("chat")   # so the old card gets removed
-    await send_card(update, ctx, uid, row, d)
-
-
-# ---------- Typed values ----------
-def apply_text(d: dict, field: str, text: str):
-    """Put a typed value into the draft. Raises ValueError with a readable message."""
-    f, text = d["f"], text.strip()
-    if field == "date":
-        f["date"] = parse_date(text).isoformat()
-    elif field == "marking":
-        m = text.upper().replace(" ", "")
-        if "-" not in m and len(m) == 3:
-            m = "9V-" + m
-        t = aircraft_map().get(m)
-        if not t:
-            raise ValueError(f"{m} isn't in the {AIRCRAFT_TAB} tab. Check the tail, or add it there first.")
-        f["marking"], f["type"] = m, t
-    elif field == "captain":
-        if not text or len(text) > 40:
-            raise ValueError("Type the captain's name (up to 40 characters).")
-        f["captain"] = re.sub(r"\s+", " ", text).upper()
-    elif field == "route":
-        codes = re.findall(r"[A-Za-z]{4}", text)
-        if len(codes) != 2:
-            raise ValueError("Type two 4-letter ICAO codes, e.g. WSSS VVTS")
-        f["from"], f["to"] = parse_airport(codes[0]), parse_airport(codes[1])
-    elif field == "times":
-        tokens = re.findall(r"\d{1,2}:\d{2}|\d{3,4}", text)
-        if len(tokens) != 2:
-            raise ValueError("Type departure and arrival, e.g. 2303 0106")
-        f["dep"], f["arr"] = (parse_time(t if ":" in t else t.zfill(4)) for t in tokens)
-    elif field == "note":
-        f["notes"] = text[:200]
-
-
-def remember(lst: list, value: str) -> list:
-    return ([value] + [x for x in lst if x != value])[:RECENT_MAX]
+    kb = InlineKeyboardMarkup([[btn(f"➕ Next sector: {last['to']} → {last['from']}", "form:next")]]) if last else None
+    await respond(update, ctx, uid, row, d, TEMPLATE_TEXT, kb)
 
 
 def draft_to_flight(f: dict) -> dict:
@@ -811,25 +880,34 @@ def draft_to_flight(f: dict) -> dict:
 
 
 # ---------- Handlers ----------
-async def form_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Plain text: either the Log flight button, or a value the card asked for."""
+async def log_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await update.message.reply_text("Not authorised.")
-    text = update.message.text or ""
-    if text.strip() == LOG_BUTTON:
-        return await start_form(update, ctx)
+    details = update.message.text.partition(" ")[2].strip()
+    if not details or details.lower() == "start":
+        return await show_template(update, ctx)
+    if "|" not in details:
+        return await take_message(update, ctx, details, new=True)
+    # The original "date | tail | captain | ..." format, still accepted.
+    try:
+        f = await asyncio.to_thread(parse_log_text, update.message.text)
+    except ValueError as e:
+        return await update.message.reply_text(f"⚠️ {e}")
     uid = update.effective_user.id
-    async with typing(update, ctx):
-        row, d = await asyncio.to_thread(load_draft, uid)
-        field = d.get("awaiting")
-        if not field:
-            return await update.message.reply_text(f"Tap {LOG_BUTTON} or send /log to log a flight.")
-        try:
-            await asyncio.to_thread(apply_text, d, field, text)
-        except ValueError as e:
-            return await update.message.reply_text(f"⚠️ {e}")
-    d["awaiting"] = None
-    await send_card(update, ctx, uid, row, d)
+    row, d = await asyncio.to_thread(load_draft, uid)
+    f["date"] = f["date"].isoformat()
+    d["f"], d["active"] = {**empty_flight(), **f}, True
+    await show_draft(update, ctx, uid, row, d)
+
+
+async def form_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Any plain message: the Log flight button, a new flight, or the missing parts of one."""
+    if not allowed(update):
+        return await update.message.reply_text("Not authorised.")
+    text = (update.message.text or "").strip()
+    if text == LOG_BUTTON:
+        return await show_template(update, ctx)
+    await take_message(update, ctx, text, new=False)
 
 
 async def form_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -838,125 +916,54 @@ async def form_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await q.answer()
     uid = update.effective_user.id
     row, d = await asyncio.to_thread(load_draft, uid)
-    data = q.data
 
-    if data in ("form:next", "form:new"):
+    if q.data == "form:next":
+        last = d.get("last")
+        if not last:
+            return await q.answer("No previous flight to continue from.", show_alert=True)
         await q.answer()
-        await q.edit_message_reply_markup(reply_markup=None)
-        d["card"] = None                     # keep the saved card in the chat
-        await asyncio.to_thread(save_draft, uid, row, d)
-        return await start_form(update, ctx, prefill_from_last=(data == "form:next"))
+        d["f"] = {**empty_flight(), "date": last["arr_date"], "marking": last["marking"],
+                  "type": last["type"], "captain": last["captain"], "from": last["to"], "to": last["from"]}
+        d["active"] = True
+        return await respond(update, ctx, uid, row, d, progress_text(d["f"]), CANCEL_KB)
 
     if d.get("card") != q.message.message_id:
-        return await q.answer("This card is out of date. Use the latest one, or tap ✈️ Log flight.",
-                              show_alert=True)
+        return await q.answer("This message is out of date. Use the latest one.", show_alert=True)
     await q.answer()
-    f = d["f"]
 
-    async def show_main(prompt=""):
-        d["awaiting"], d["menu"] = None, None
-        await asyncio.to_thread(save_draft, uid, row, d)
-        await safe_edit(q, card_text(d, prompt), main_keyboard(d))
-
-    async def show_menu(menu, hint):
-        d["awaiting"], d["menu"] = None, menu
-        await asyncio.to_thread(save_draft, uid, row, d)
-        await safe_edit(q, card_text(d, hint), menu_keyboard(d, menu))
-
-    async def ask(field):
-        d["awaiting"] = field
-        await asyncio.to_thread(save_draft, uid, row, d)
-        await safe_edit(q, card_text(d, PROMPTS[field]), menu_keyboard(d, "back"))
-
-    # Field buttons
-    if data == "f:date":
-        return await show_menu("date", MENU_HINT["date"])
-    if data == "f:tail":
-        if not d["recent_tails"]:
-            return await show_menu("alltails", MENU_HINT["marking"])
-        return await show_menu("tail", MENU_HINT["marking"])
-    if data == "f:capt":
-        if not d["recent_capts"]:
-            return await ask("captain")
-        return await show_menu("capt", MENU_HINT["captain"])
-    if data == "f:cap":
-        return await show_menu("cap", MENU_HINT["capacity"])
-    if data == "f:route":
-        if not d.get("last"):
-            return await ask("route")
-        return await show_menu("route", MENU_HINT["route"])
-    if data == "f:times":
-        return await ask("times")
-    if data == "f:note":
-        return await ask("note")
-    if data == "form:back":
-        return await show_main()
-
-    # Choices
-    if data == "v:date:today":
-        f["date"] = datetime.now(timezone.utc).date().isoformat()
-        return await show_main()
-    if data == "v:date:type":
-        return await ask("date")
-    if data == "v:tail:*all":
-        return await show_menu("alltails", MENU_HINT["marking"])
-    if data == "v:tail:*type":
-        return await ask("marking")
-    if data.startswith("v:tail:"):
-        try:
-            await asyncio.to_thread(apply_text, d, "marking", data[7:])
-        except ValueError as e:
-            return await show_main(f"⚠️ {e}")
-        return await show_main()
-    if data == "v:capt:*type":
-        return await ask("captain")
-    if data.startswith("v:capt:"):
-        i = int(data[7:])
-        if i < len(d["recent_capts"]):
-            f["captain"] = d["recent_capts"][i]
-        return await show_main()
-    if data.startswith("v:cap:"):
-        f["capacity"] = data[6:]
-        return await show_main()
-    if data == "v:route:ret" and d.get("last"):
-        f["from"], f["to"] = d["last"]["to"], d["last"]["from"]
-        return await show_main()
-    if data == "v:route:*type":
-        return await ask("route")
-
-    if data == "form:cancel":
+    if q.data == "form:cancel":
         nd = blank_draft(d)
         await asyncio.to_thread(save_draft, uid, row, nd)
-        return await safe_edit(q, "❌ Cancelled. Nothing was saved.")
+        return await q.edit_message_text("❌ Cancelled. Nothing was saved.")
 
-    if data == "form:save":
-        if not complete(f):
-            return await show_main("⚠️ Some fields are still empty.")
-        await safe_edit(q, card_text(d, "⏳ Saving…"))
+    if q.data == "form:edit":
+        await q.edit_message_reply_markup(reply_markup=CANCEL_KB)
+        return await q.message.reply_text(
+            "✏️ Send just what to change, e.g.  P2  or  0208-0406  or  VVTS-WSSS  or the captain's name.")
+
+    if q.data == "form:save":
+        f = d["f"]
+        if missing(f) or check_flight(f, d.get("last"))[0]:
+            return await q.answer("Some details are missing or wrong.", show_alert=True)
+        await q.edit_message_text(summary_text(f, heading="⏳ Saving…"))
         try:
             async with typing(update, ctx):
                 ok, msg = await asyncio.to_thread(write_flight, draft_to_flight(f))
         except Exception as e:
             logging.exception("Save failed")
-            return await safe_edit(q, card_text(d, f"⚠️ Couldn't save. {friendly_error(e)}"),
-                                   main_keyboard(d))
+            return await q.edit_message_text(
+                summary_text(f, heading=f"⚠️ Couldn't save. {friendly_error(e)}"), reply_markup=CONFIRM_KB)
         if not ok and msg.startswith("Already logged"):
-            return await safe_edit(q, card_text(d, f"⚠️ {msg}"), main_keyboard(d))
-        # Remember this flight for next time, then start a clean draft.
-        arr_date = draft_to_flight(f)["date"]
-        if f["arr"] < f["dep"]:
-            arr_date += timedelta(days=1)
+            return await q.edit_message_text(summary_text(f, heading=f"⚠️ {msg}"), reply_markup=CANCEL_KB)
+        arr_date = draft_to_flight(f)["date"] + timedelta(days=1 if f["arr"] < f["dep"] else 0)
         nd = blank_draft(d)
-        nd["recent_tails"] = remember(d["recent_tails"], f["marking"])
-        nd["recent_capts"] = remember(d["recent_capts"], f["captain"])
         nd["last"] = {"marking": f["marking"], "type": f["type"], "captain": f["captain"],
                       "from": f["from"], "to": f["to"], "arr_date": arr_date.isoformat()}
-        nd["card"], nd["chat"] = None, d["chat"]   # the saved card stays in the chat as a record
+        nd["chat"] = d.get("chat")
         await asyncio.to_thread(save_draft, uid, row, nd)
-        done = card_text(d).replace("✈️ New flight", "✅ Saved" if ok else "🕓 Waiting")
-        done = done.replace("\n\nCheck everything, then tap ✅ Save.", "")
-        return await safe_edit(q, f"{done}\n\n{msg}", InlineKeyboardMarkup(
-            [[btn("➕ Next sector", "form:next"), btn("✈️ New flight", "form:new")]]))
+        heading = f"✅ Saved · {msg}" if ok else f"🕓 {msg}"
+        return await q.edit_message_text(summary_text(f, heading=heading), reply_markup=InlineKeyboardMarkup(
+            [[btn(f"➕ Next sector: {f['to']} → {f['from']}", "form:next")]]))
 
 
 async def retry_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1020,8 +1027,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("commit", commit_cmd))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, page_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, form_text))
-    app.add_handler(CallbackQueryHandler(form_button, pattern=r"^(f|v|form):"))
-    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(CallbackQueryHandler(form_button, pattern=r"^form:"))
     app.add_error_handler(on_error)
     return app
 

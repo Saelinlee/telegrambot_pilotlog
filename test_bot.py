@@ -254,54 +254,6 @@ def test_read_page_parses_model_json(monkeypatch):
     assert extract.read_page(b"img")["rows"][0]["marking"] == "9V-NCM"
 
 
-# ---------- Stateless confirm (works on serverless) ----------
-LOG_TEXT = "/log 3-Apr-26 | 9V-NCM | KHOR YONG KOK | P1 U/S | WSSS | VVTS | 2303 | 0106"
-
-
-class FakeQuery:
-    def __init__(self, data, original_text):
-        self.data = data
-        original = types.SimpleNamespace(text=original_text) if original_text else None
-        self.message = types.SimpleNamespace(text="summary", reply_to_message=original)
-        self.edits = []
-
-    async def answer(self):
-        pass
-
-    async def edit_message_text(self, text, **kw):
-        self.edits.append(text)
-
-
-def _callback(uid, data, original_text):
-    q = FakeQuery(data, original_text)
-    return types.SimpleNamespace(effective_user=types.SimpleNamespace(id=uid), callback_query=q), q
-
-
-def test_log_shows_placeholder_then_summary(book):
-    u = _update(111)
-    u.message.text = LOG_TEXT
-    asyncio.run(bot.log_cmd(u, None))
-    reply = u.message.sent[0]
-    assert len(u.message.sent) == 1                       # one bubble, edited in place
-    assert reply.kw["do_quote"] is True                   # quoted, so ✅ can read it back
-    assert "Block time: 2:03" in reply.text and reply.kw["reply_markup"] is bot.CONFIRM_BUTTONS
-
-
-def test_log_input_error_replaces_placeholder(book):
-    u = _update(111)
-    u.message.text = "/log 3-Apr-26 | 9V-NCM | X | P2 | WSSS | VVTS | 2460 | 0106"
-    asyncio.run(bot.log_cmd(u, None))
-    assert u.message.replies == ["Can't read time '2460'. Use HHMM in UTC, e.g. 2303."]
-
-
-def test_log_missing_remarks_tab_is_reported(book):
-    del book.tabs["Remarks"]
-    u = _update(111)
-    u.message.text = LOG_TEXT
-    asyncio.run(bot.log_cmd(u, None))
-    assert "no tab named 'Remarks'" in u.message.replies[0]
-
-
 def test_error_handler_replies(book):
     sent = []
 
@@ -315,40 +267,6 @@ def test_error_handler_replies(book):
 
     asyncio.run(bot.on_error(FakeUpdate(update_id=1), types.SimpleNamespace(error=RuntimeError("boom"))))
     assert "Something went wrong" in sent[0] and "boom" in sent[0]
-
-
-def test_confirm_reads_flight_from_quoted_message(book):
-    upd, q = _callback(111, "ok", LOG_TEXT)
-    asyncio.run(bot.on_button(upd, None))
-    assert "Logged in APR 26" in q.edits[-1]
-    assert book.tabs["APR 26"].get_all_values()[4][1] == "2026-04-03"
-
-
-def test_confirm_twice_does_not_duplicate(book):
-    for _ in range(2):
-        upd, q = _callback(111, "ok", LOG_TEXT)
-        asyncio.run(bot.on_button(upd, None))
-    assert "Already logged" in q.edits[-1]
-    assert book.tabs["APR 26"].get_all_values()[5][1] == ""
-
-
-def test_cancel_writes_nothing(book):
-    upd, q = _callback(111, "no", LOG_TEXT)
-    asyncio.run(bot.on_button(upd, None))
-    assert q.edits == ["Cancelled."]
-    assert book.tabs["APR 26"].get_all_values()[4][1] == ""
-
-
-def test_confirm_without_original_message(book):
-    upd, q = _callback(111, "ok", None)
-    asyncio.run(bot.on_button(upd, None))
-    assert "send it again" in q.edits[-1]
-
-
-def test_stranger_button_ignored(book):
-    upd, q = _callback(999, "ok", LOG_TEXT)
-    asyncio.run(bot.on_button(upd, None))
-    assert q.edits == [] and book.tabs["APR 26"].get_all_values()[4][1] == ""
 
 
 @pytest.mark.parametrize("raw", [
